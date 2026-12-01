@@ -86,6 +86,18 @@ fn apply_max_memory(jvm_list: &mut Vec<String>, max_memory_mb: i32) {
     jvm_list.push(format!("-Xmx{max_memory_mb}m"));
 }
 
+/// 宿主是否已通过 `extra_jvm_args` 自行指定 GC（`-XX:+Use*GC`）。
+fn host_picks_gc(options: &LaunchOptions) -> bool {
+    options
+        .java_options
+        .as_ref()
+        .and_then(|j| j.extra_jvm_args.as_ref())
+        .is_some_and(|args| {
+            args.iter()
+                .any(|arg| arg.starts_with("-XX:+Use") && arg.ends_with("GC"))
+        })
+}
+
 impl LaunchExecutor {
     /// 创建启动执行器（源构造函数 `LaunchExecutor(string launchName, string gameDir)`）
     pub(crate) fn new(launch_name: String, game_dir: String) -> Self {
@@ -487,9 +499,13 @@ impl LaunchExecutor {
         let config = self.parse_game_json(&game_dir, &options.version)?;
 
         if add_default_params {
-            // 添加默认参数（源 607-632 行，顺序逐字）
-            jvm_list.push("-XX:+UseG1GC".to_string());
-            jvm_list.push("-XX:-UseAdaptiveSizePolicy".to_string());
+            // 添加默认参数（源 607-632 行，顺序逐字）。
+            // 宿主已自行指定 GC（如 ZGC）时必须跳过 G1 默认，否则 JVM 报
+            // "Multiple garbage collectors selected" 直接启动失败。
+            if !host_picks_gc(options) {
+                jvm_list.push("-XX:+UseG1GC".to_string());
+                jvm_list.push("-XX:-UseAdaptiveSizePolicy".to_string());
+            }
             jvm_list.push("-XX:-OmitStackTraceInFastThrow".to_string());
             jvm_list.push("-Dfml.ignoreInvalidMinecraftCertificates=True".to_string());
             jvm_list.push("-Dfml.ignorePatchDiscrepancies=True".to_string());
@@ -542,7 +558,10 @@ impl LaunchExecutor {
             jvm_list.push("-cp".to_string());
             jvm_list.push("${classpath}".to_string());
             jvm_list.push("${authlib_injector_param}".to_string());
-            jvm_list.push("-Xmn256m".to_string());
+            // ZGC 不接受固定新生代大小（-Xmn），宿主自带 GC 时不再注入该默认值。
+            if !host_picks_gc(options) {
+                jvm_list.push("-Xmn256m".to_string());
+            }
             if add_default_params {
                 apply_max_memory(&mut jvm_list, max_memory);
             }
@@ -1112,6 +1131,76 @@ mod tests {
         };
         let args = executor.get_game_params(&options).unwrap();
         assert_eq!(&args[args.len() - 2..], ["--title", "\"a\tb\""]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 宿主自带 GC 参数时不能再加 G1，否则 JVM 报
+    /// "Multiple garbage collectors selected" 直接启动失败。
+    #[test]
+    fn extra_gc_args_replace_default_g1() {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-jvm-gc-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let version_dir = dir.join("versions").join("1.20.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.20.1.json"),
+            r#"{"id":"1.20.1","arguments":{"jvm":[],"game":[]},"assetIndex":{"id":"1"}}"#,
+        )
+        .unwrap();
+
+        let executor =
+            LaunchExecutor::new("Qomicex".to_string(), dir.to_string_lossy().into_owned());
+        let options = crate::models::launch::LaunchOptions {
+            version: "1.20.1".to_string(),
+            java_options: Some(crate::models::launch::JavaOptions {
+                extra_jvm_args: Some(vec!["-XX:+UseZGC".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let args = executor.get_jvm_params(&options).unwrap();
+        assert!(!args.iter().any(|a| a == "-XX:+UseG1GC"), "{args:?}");
+        assert!(args.iter().any(|a| a == "-XX:+UseZGC"), "{args:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧版 JSON（无 `arguments.jvm`）会注入 `-Xmn256m`，而 ZGC 不接受该参数；
+    /// 宿主自带 GC 时必须一并省掉。
+    #[test]
+    fn legacy_json_drops_young_gen_size_when_host_picks_gc() {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-jvm-gc-legacy-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let version_dir = dir.join("versions").join("1.7.10");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.7.10.json"),
+            r#"{"id":"1.7.10","minecraftArguments":"--username ${auth_player_name}"}"#,
+        )
+        .unwrap();
+
+        let executor =
+            LaunchExecutor::new("Qomicex".to_string(), dir.to_string_lossy().into_owned());
+        let mut options = crate::models::launch::LaunchOptions {
+            version: "1.7.10".to_string(),
+            java_options: Some(crate::models::launch::JavaOptions {
+                extra_jvm_args: Some(vec!["-XX:+UseZGC".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let args = executor.get_jvm_params(&options).unwrap();
+        assert!(!args.iter().any(|a| a == "-Xmn256m"), "{args:?}");
+
+        // 未指定 GC 时保持原行为。
+        options.java_options.as_mut().unwrap().extra_jvm_args = None;
+        let args = executor.get_jvm_params(&options).unwrap();
+        assert!(args.iter().any(|a| a == "-Xmn256m"), "{args:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
