@@ -558,7 +558,10 @@ impl LaunchExecutor {
             jvm_list.push("-cp".to_string());
             jvm_list.push("${classpath}".to_string());
             jvm_list.push("${authlib_injector_param}".to_string());
-            jvm_list.push("-Xmn256m".to_string());
+            // ZGC 不接受固定新生代大小（-Xmn），宿主自带 GC 时不再注入该默认值。
+            if !host_picks_gc(options) {
+                jvm_list.push("-Xmn256m".to_string());
+            }
             if add_default_params {
                 apply_max_memory(&mut jvm_list, max_memory);
             }
@@ -1161,6 +1164,43 @@ mod tests {
         let args = executor.get_jvm_params(&options).unwrap();
         assert!(!args.iter().any(|a| a == "-XX:+UseG1GC"), "{args:?}");
         assert!(args.iter().any(|a| a == "-XX:+UseZGC"), "{args:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧版 JSON（无 `arguments.jvm`）会注入 `-Xmn256m`，而 ZGC 不接受该参数；
+    /// 宿主自带 GC 时必须一并省掉。
+    #[test]
+    fn legacy_json_drops_young_gen_size_when_host_picks_gc() {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-jvm-gc-legacy-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let version_dir = dir.join("versions").join("1.7.10");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.7.10.json"),
+            r#"{"id":"1.7.10","minecraftArguments":"--username ${auth_player_name}"}"#,
+        )
+        .unwrap();
+
+        let executor =
+            LaunchExecutor::new("Qomicex".to_string(), dir.to_string_lossy().into_owned());
+        let mut options = crate::models::launch::LaunchOptions {
+            version: "1.7.10".to_string(),
+            java_options: Some(crate::models::launch::JavaOptions {
+                extra_jvm_args: Some(vec!["-XX:+UseZGC".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let args = executor.get_jvm_params(&options).unwrap();
+        assert!(!args.iter().any(|a| a == "-Xmn256m"), "{args:?}");
+
+        // 未指定 GC 时保持原行为。
+        options.java_options.as_mut().unwrap().extra_jvm_args = None;
+        let args = executor.get_jvm_params(&options).unwrap();
+        assert!(args.iter().any(|a| a == "-Xmn256m"), "{args:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
