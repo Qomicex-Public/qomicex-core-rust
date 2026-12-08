@@ -69,6 +69,25 @@ pub enum ModloaderType {
     OptiFine = 10,
 }
 
+impl ModloaderType {
+    /// 前端展示用的加载器名（与后端字符串枚举一致）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModloaderType::Unknown => "Unknown",
+            ModloaderType::Vanilla => "Vanilla",
+            ModloaderType::Forge => "Forge",
+            ModloaderType::NeoForge => "NeoForge",
+            ModloaderType::Cleanroom => "Cleanroom",
+            ModloaderType::LegacyFabric => "LegacyFabric",
+            ModloaderType::Babric => "Babric",
+            ModloaderType::Fabric => "Fabric",
+            ModloaderType::Quilt => "Quilt",
+            ModloaderType::LiteLoader => "LiteLoader",
+            ModloaderType::OptiFine => "OptiFine",
+        }
+    }
+}
+
 /// 表示版本清单缓存信息
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
