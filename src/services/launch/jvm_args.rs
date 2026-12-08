@@ -41,7 +41,7 @@ use crate::services::version::locator::DefaultVersionLocator;
 use crate::util::file_helper::format_dir_path;
 use crate::util::lib_helper::{
     check_libs_ver, dedup_libs_by_path, is_class_path, is_rule_suitable, maven_to_path,
-    remove_conflicting_libraries,
+    merge_libraries, remove_conflicting_libraries,
 };
 use crate::util::platform::{generate_uuid, get_separator};
 
@@ -398,6 +398,7 @@ impl LaunchExecutor {
             })?;
 
         let mut lib_list: Vec<Library> = Vec::new();
+
         for lib in &meta.libraries {
             match &lib.rules {
                 Some(rules) if !rules.is_empty() => {
@@ -422,8 +423,15 @@ impl LaunchExecutor {
             if !parent.is_empty() {
                 let mut parent_options = options.clone();
                 parent_options.version = parent.clone();
+                // 同 extra_game_args：只在根版本合并一次
+                parent_options.extra_libraries = None;
                 lib_list.extend(self.get_class_path(&parent_options)?);
             }
+        }
+
+        // 启动器注入的额外库：同名覆盖、其余追加。放在继承链之后，才能覆盖到父版本条目
+        if let Some(extra) = &options.extra_libraries {
+            merge_libraries(&mut lib_list, extra);
         }
 
         // 源：LibHelper.RemoveConflictingLibraries(LibHelper.CheckLibsVer(LibList))
@@ -1201,6 +1209,61 @@ mod tests {
         options.java_options.as_mut().unwrap().extra_jvm_args = None;
         let args = executor.get_jvm_params(&options).unwrap();
         assert!(args.iter().any(|a| a == "-Xmn256m"), "{args:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 启动器注入的额外库：name 完全相同则覆盖版本 JSON 条目，不同则追加（loongarch / freebsd 自编译库依赖此行为）。
+    #[test]
+    fn extra_libraries_override_same_name_and_append_others() {
+        use crate::models::version_metadata::Library;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-extra-libs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let version_dir = dir.join("versions").join("1.20.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.20.1.json"),
+            r#"{"id":"1.20.1","type":"release","mainClass":"net.minecraft.client.main.Main",
+                "releaseTime":"2023-06-12T00:00:00+00:00","time":"2023-06-12T00:00:00+00:00",
+                "libraries":[
+                {"name":"org.lwjgl:lwjgl:3.3.1","downloads":{"artifact":{"path":"org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1.jar","url":"https://example.invalid/a.jar","sha1":"","size":0}}},
+                {"name":"org.lwjgl:lwjgl-stb:3.3.1:natives-linux-arm64","downloads":{"artifact":{"path":"org/lwjgl/lwjgl-stb/3.3.1/lwjgl-stb-3.3.1-natives-linux-arm64.jar","url":"https://example.invalid/b.jar","sha1":"","size":0}}}
+            ]}"#,
+        )
+        .unwrap();
+
+        let lib = |name: &str| Library {
+            name: name.to_string(),
+            downloads: None,
+            rules: None,
+            natives: None,
+            extract: None,
+        };
+        let executor =
+            LaunchExecutor::new("Qomicex".to_string(), dir.to_string_lossy().into_owned());
+        let options = crate::models::launch::LaunchOptions {
+            version: "1.20.1".to_string(),
+            extra_libraries: Some(vec![
+                lib("org.lwjgl:lwjgl:3.3.1"),
+                lib("org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64"),
+            ]),
+            ..Default::default()
+        };
+
+        let libs = executor.get_class_path(&options).unwrap();
+        let names: Vec<&str> = libs.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "org.lwjgl:lwjgl:3.3.1",
+                "org.lwjgl:lwjgl-stb:3.3.1:natives-linux-arm64",
+                "org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64",
+            ]
+        );
+        assert!(libs[0].downloads.is_none(), "同名库应被 extra 覆盖");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

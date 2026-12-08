@@ -34,7 +34,7 @@ use crate::services::version::loader_detect;
 use crate::services::version::locator_miss::AssetIndexData;
 use crate::util::file_helper::validate_file_hash;
 use crate::util::json_helper;
-use crate::util::lib_helper::{check_libs_ver, is_rules_suitable};
+use crate::util::lib_helper::{check_libs_ver, is_rules_suitable, merge_libraries};
 use crate::util::version_json;
 
 /// 下载源镜像配置（源：DefaultVersionLocator 内嵌套私有类 DownloadSource；
@@ -473,26 +473,7 @@ impl VersionLocator for DefaultVersionLocator {
         &self,
         meta: &CompleteVersionMetadata,
     ) -> Result<Vec<MissFileInfo>, Error> {
-        let mut miss_files = Vec::new();
-        for lib in self.get_libraries(meta) {
-            for item in self.get_library_check_items(&lib) {
-                let local_path = Path::new(&self.game_root_path)
-                    .join("libraries")
-                    .join(&item.path);
-                let local_path_str = local_path.to_string_lossy().into_owned();
-                // 源：File.Exists(localPath) && (string.IsNullOrEmpty(item.Sha1) || ValidateFileHash(...))
-                if local_path.is_file()
-                    && (item.sha1.is_empty() || validate_file_hash(&local_path_str, &item.sha1))
-                {
-                    continue;
-                }
-                miss_files.push(MissFileInfo {
-                    path: local_path_str,
-                    ..item
-                });
-            }
-        }
-        Ok(miss_files)
+        Ok(self.miss_items_of(&self.get_libraries(meta)))
     }
 
     /// 获取缺失库文件列表（源：GetMissLibrariesAsync(string jsonData)，第 166-167 行）
@@ -502,6 +483,24 @@ impl VersionLocator for DefaultVersionLocator {
     ) -> Result<Vec<MissFileInfo>, Error> {
         let meta = self.get_meta_from_json(json_data)?;
         self.get_miss_libraries(&meta).await
+    }
+
+    /// 获取合并额外库后的缺失文件列表（非源方法）：额外库同名覆盖版本库条目后，
+    /// 走与 `get_miss_files` 相同的库/主 Jar/资源检查。
+    async fn get_miss_files_from_json_with_extra(
+        &self,
+        json_data: &str,
+        extra: &[Library],
+    ) -> Result<Vec<MissFileInfo>, Error> {
+        let meta = self.get_meta_from_json(json_data)?;
+        let mut libs = self.get_libraries(&meta);
+        merge_libraries(&mut libs, extra);
+        let mut miss_files = self.miss_items_of(&libs);
+        if let Some(miss_main_jar) = self.get_miss_main_jar(&meta).await? {
+            miss_files.push(miss_main_jar);
+        }
+        miss_files.extend(self.get_miss_assets(&meta).await?);
+        Ok(miss_files)
     }
 
     /// 获取缺失主 Jar 文件（源：GetMissMainJarAsync(CompleteVersionMetadata meta)，

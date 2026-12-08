@@ -49,6 +49,7 @@ use crate::error::Error;
 use crate::models::installer::MissFileInfo;
 use crate::models::version_metadata::{AssetIndex, Library};
 use crate::services::version::locator::DefaultVersionLocator;
+use crate::util::file_helper::validate_file_hash;
 use crate::util::lib_helper::maven_to_path;
 use crate::util::platform::{get_current_arch, get_current_os_name};
 
@@ -280,6 +281,31 @@ impl DefaultVersionLocator {
         items
     }
 
+    /// 逐个库文件的缺失判定（`get_miss_libraries` 的判定主体，额外库复用同一逻辑）。
+    /// 文件存在且（Sha1 为空或 SHA1 匹配）→ 跳过；否则记为缺失，Path 替换为本地绝对路径。
+    pub(crate) fn miss_items_of(&self, libs: &[Library]) -> Vec<MissFileInfo> {
+        let mut miss_files = Vec::new();
+        for lib in libs {
+            for item in self.get_library_check_items(lib) {
+                let local_path = Path::new(&self.game_root_path)
+                    .join("libraries")
+                    .join(&item.path);
+                let local_path_str = local_path.to_string_lossy().into_owned();
+                // 源：File.Exists(localPath) && (string.IsNullOrEmpty(item.Sha1) || ValidateFileHash(...))
+                if local_path.is_file()
+                    && (item.sha1.is_empty() || validate_file_hash(&local_path_str, &item.sha1))
+                {
+                    continue;
+                }
+                miss_files.push(MissFileInfo {
+                    path: local_path_str,
+                    ..item
+                });
+            }
+        }
+        miss_files
+    }
+
     /// 库 URL 镜像替换（源：ReplaceLibraryUrl，第 330-335 行，规则逐字保留）。
     /// C# 参数为 `string?`，调用处均传非空 URL → Rust `&str`；
     /// URL 为空（C# null/空串同判）→ `{librariesSource}{path}`；否则替换
@@ -292,5 +318,63 @@ impl DefaultVersionLocator {
             "https://libraries.minecraft.net/",
             &self.download_source.libraries_source,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::version::VersionLocator;
+    use crate::models::download::DownloadMirror;
+
+    /// 额外库参与缺失检查：同名覆盖后不再按官方 SHA1 判定缺失（否则会回下官方包覆盖自编译库），
+    /// 新坐标正常记为缺失。
+    #[tokio::test]
+    async fn extra_libraries_override_suppresses_official_sha1_miss() {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-miss-extra-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let game_root = dir.to_string_lossy().into_owned();
+        let locator = DefaultVersionLocator::new(game_root.clone(), DownloadMirror::Official);
+
+        let json = r#"{"id":"1.20.1","type":"release","mainClass":"net.minecraft.client.main.Main",
+            "releaseTime":"2023-06-12T00:00:00+00:00","time":"2023-06-12T00:00:00+00:00",
+            "libraries":[{"name":"org.lwjgl:lwjgl:3.3.1","downloads":{"artifact":{"path":"org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1.jar","url":"https://example.invalid/official.jar","sha1":"deadbeef","size":1}}}]}"#;
+
+        // 自编译覆盖包已就位，内容与官方 SHA1 不符
+        let overridden = Path::new(&game_root)
+            .join("libraries")
+            .join(maven_to_path("org.lwjgl:lwjgl:3.3.1"));
+        std::fs::create_dir_all(overridden.parent().unwrap()).unwrap();
+        std::fs::write(&overridden, b"self-built").unwrap();
+
+        let lib = |name: &str| Library {
+            name: name.to_string(),
+            downloads: None,
+            rules: None,
+            natives: None,
+            extract: None,
+        };
+        let extra = vec![
+            lib("org.lwjgl:lwjgl:3.3.1"),
+            lib("org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64"),
+        ];
+
+        let miss = locator
+            .get_miss_files_from_json_with_extra(json, &extra)
+            .await
+            .unwrap();
+        assert!(
+            miss.iter()
+                .all(|m| !Path::new(&m.path).ends_with("lwjgl-3.3.1.jar")),
+            "同名覆盖不应被判缺失: {miss:?}"
+        );
+        assert_eq!(miss.len(), 1);
+        assert!(Path::new(&miss[0].path).ends_with(maven_to_path(
+            "org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
