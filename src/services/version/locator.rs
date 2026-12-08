@@ -25,11 +25,12 @@ use crate::api::version::VersionLocator;
 use crate::error::Error;
 use crate::models::download::DownloadMirror;
 use crate::models::installer::MissFileInfo;
-use crate::models::local::{LocalVersionInfo, ModloaderInfo, ModloaderType};
+use crate::models::local::{LocalVersionInfo, ModloaderInfo};
 use crate::models::version_metadata::{
     ArgumentItem, CompleteVersionMetadata, Library, VersionArguments,
 };
 use crate::net::NetworkConfig;
+use crate::services::version::loader_detect;
 use crate::services::version::locator_miss::AssetIndexData;
 use crate::util::file_helper::validate_file_hash;
 use crate::util::json_helper;
@@ -311,265 +312,26 @@ impl DefaultVersionLocator {
         "Unknown".to_string()
     }
 
-    /// 识别版本包含的 Mod 加载器（源：GetModloaderType；完整移植，不简化）
+    /// 识别版本包含的 Mod 加载器（委托 `loader_detect`，与后端共用同一实现）。
     fn get_modloader_type(&self, meta: &CompleteVersionMetadata) -> Vec<ModloaderInfo> {
-        let mut types = Vec::new();
-        let mut is_forge_found = false;
-        let mut is_neo_forge_found = false;
-        let mut is_fabric_found = false;
-        let mut is_quilt_found = false;
-        let mut is_optifine_found = false;
-        let mut is_liteloader_found = false;
-        let mut is_cleanroom_found = false;
-        let mut is_babric_found = false;
-        // 源 isLegacyFabricFound：仅置位、从未读取（源同）——
-        // 保留状态以对齐行为，赋值处抑制 unused_assignments 告警
-        let mut _is_legacy_fabric_found = false;
-
-        // 源 `if (meta != null)`：Rust 引用非空，恒成立，直接执行
-
-        // 检查 libraries（源逻辑：name 先整体小写，后续 Contains/Split 均作用于小写串）
-        for lib in &meta.libraries {
-            let name = lib.name.to_lowercase();
-            if !name.is_empty() {
-                // 识别 OptiFine
-                if name.contains("optifine") {
-                    let name_parts: Vec<&str> = name.split(':').collect();
-                    if name_parts.len() == 3 {
-                        if name_parts[1] == "optifine" {
-                            is_optifine_found = true;
-                            let ver = mod_version_from(name_parts[2]);
-                            types.push(ModloaderInfo {
-                                r#type: ModloaderType::OptiFine,
-                                version: ver,
-                            });
-                        }
-                    }
-                }
-                // 识别 LiteLoader
-                if name.contains("liteloader") {
-                    let name_parts: Vec<&str> = name.split(':').collect();
-                    if name_parts.len() == 3 {
-                        if name_parts[1] == "liteloader" {
-                            is_liteloader_found = true;
-                            let ver = mod_version_from(name_parts[2]);
-                            types.push(ModloaderInfo {
-                                r#type: ModloaderType::LiteLoader,
-                                version: ver,
-                            });
-                        }
-                    }
-                }
-                // 识别 Cleanroom（第一处；源 Trace.WriteLine → eprintln!）
-                if name.contains("cleanroom") {
-                    eprintln!("{name} Found");
-                    let name_parts: Vec<&str> = name.split(':').collect();
-                    if name_parts.len() == 3 {
-                        if name_parts[1] == "cleanroom" {
-                            is_cleanroom_found = true;
-                            let ver = mod_version_from(name_parts[2]);
-                            types.push(ModloaderInfo {
-                                r#type: ModloaderType::Cleanroom,
-                                version: ver,
-                            });
-                        }
-                    }
-                }
-                // 识别旧版本 Forge
-                if name.contains("forge") {
-                    let name_parts: Vec<&str> = name.split(':').collect();
-                    if name_parts.len() == 3 {
-                        if name_parts[1] == "forge" {
-                            is_forge_found = true;
-                            let ver = mod_version_from(name_parts[2]);
-                            types.push(ModloaderInfo {
-                                r#type: ModloaderType::Forge,
-                                version: ver,
-                            });
-                        }
-                    }
-                }
-                // 识别新版本 Forge（fmlloader）
-                if name.contains("minecraftforge") {
-                    let name_parts: Vec<&str> = name.split(':').collect();
-                    if name_parts.len() == 3 {
-                        if name_parts[1] == "fmlloader" {
-                            is_forge_found = true;
-                            let ver = mod_version_from(name_parts[2]);
-                            types.push(ModloaderInfo {
-                                r#type: ModloaderType::Forge,
-                                version: ver,
-                            });
-                        }
-                    }
-                }
-                // 识别 Babric
-                if name.contains("babric") {
-                    let name_parts: Vec<&str> = name.split(':').collect();
-                    if name_parts.len() == 3 && name_parts[0] == "babric" {
-                        is_babric_found = true;
-                        types.push(ModloaderInfo {
-                            r#type: ModloaderType::Babric,
-                            version: "Unknown".to_string(),
-                        });
-                    }
-                }
-                // 识别 Fabric（源条件 `!isBabricFound`）
-                if name.contains("fabric") && !is_babric_found {
-                    let name_parts: Vec<&str> = name.split(':').collect();
-                    if name_parts.len() == 3 {
-                        if name_parts[1] == "fabric" || name_parts[1] == "fabric-loader" {
-                            // 判断是 LegacyFabric 还是正常的 Fabric（name 已小写）
-                            if name_parts[0].contains("legacyfabric") {
-                                _is_legacy_fabric_found = true;
-                                types.push(ModloaderInfo {
-                                    r#type: ModloaderType::LegacyFabric,
-                                    version: name_parts[2].to_string(),
-                                });
-                            } else {
-                                is_fabric_found = true;
-                                types.push(ModloaderInfo {
-                                    r#type: ModloaderType::Fabric,
-                                    version: name_parts[2].to_string(),
-                                });
-                            }
-                        }
-                    }
-                }
-                // 识别 Quilt
-                if name.contains("quilt") {
-                    let name_parts: Vec<&str> = name.split(':').collect();
-                    if name_parts.len() == 3 {
-                        if name_parts[1] == "quilt" || name_parts[1] == "quilt-loader" {
-                            is_quilt_found = true;
-                            types.push(ModloaderInfo {
-                                r#type: ModloaderType::Quilt,
-                                version: name_parts[2].to_string(),
-                            });
-                        }
-                    }
-                }
-                // 识别 Cleanroom（第二处，源 parts[1] 用 Contains 判定）
-                if name.contains("cleanroom") {
-                    let name_parts: Vec<&str> = name.split(':').collect();
-                    if name_parts.len() == 3 {
-                        if name_parts[1].contains("cleanroom") {
-                            is_cleanroom_found = true;
-                            types.push(ModloaderInfo {
-                                r#type: ModloaderType::Cleanroom,
-                                version: name_parts[2].to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // 检查 arguments（仅新格式；--fml.neoForgeVersion / --fml.forgeVersion 取当前元素值）
-        if let Some(VersionArguments::New { game, .. }) = &meta.arguments {
-            let mut can_get_version = false;
-            for arg in game {
-                let value = match arg {
-                    ArgumentItem::String(s) => s.clone(),
-                    _ => String::new(),
-                };
-                if value == "--fml.neoForgeVersion" {
-                    can_get_version = true;
-                }
-                if value == "--fml.forgeVersion" {
-                    can_get_version = true;
-                }
-                if can_get_version {
-                    if !value.is_empty() {
-                        types.push(ModloaderInfo {
-                            r#type: ModloaderType::NeoForge,
-                            version: value,
-                        });
-                    } else {
-                        types.push(ModloaderInfo {
-                            r#type: ModloaderType::NeoForge,
-                            version: "Unknown".to_string(),
-                        });
-                    }
-                    is_neo_forge_found = true;
-                    break;
-                }
-            }
-        }
-
-        // 检查 mainClass（源：小写后比较）
-        let main_class = meta.main_class.to_lowercase();
-        if main_class == "net.minecraft.client.main.main" {
-            return vec![ModloaderInfo {
-                r#type: ModloaderType::Vanilla,
-                version: String::new(),
-            }];
-        }
-        if !is_quilt_found && main_class == "org.quiltmc.loader.impl.launch.knot.knotclient" {
-            is_quilt_found = true;
-            types.push(ModloaderInfo {
-                r#type: ModloaderType::Quilt,
-                version: "Unknown".to_string(),
-            });
-        }
-        if !(is_neo_forge_found || is_forge_found)
-            && main_class == "cpw.mods.bootstraplauncher.bootstraplauncher"
-        {
-            is_neo_forge_found = true;
-            types.push(ModloaderInfo {
-                r#type: ModloaderType::NeoForge,
-                version: "Unknown".to_string(),
-            });
-        }
-        if !is_fabric_found
-            && !is_babric_found
-            && main_class == "net.fabricmc.loader.impl.launch.knot.knotclient"
-        {
-            is_fabric_found = true;
-            types.push(ModloaderInfo {
-                r#type: ModloaderType::Fabric,
-                version: "Unknown".to_string(),
-            });
-        }
-        if !is_forge_found && main_class == "net.minecraftforge.bootstrap.bootstraplauncher" {
-            is_forge_found = true;
-            types.push(ModloaderInfo {
-                r#type: ModloaderType::Forge,
-                version: "Unknown".to_string(),
-            });
-        }
-        if !is_cleanroom_found && main_class == "top.outlands.foundation.boot.foundation" {
-            is_cleanroom_found = true;
-            types.push(ModloaderInfo {
-                r#type: ModloaderType::Cleanroom,
-                version: "Unknown".to_string(),
-            });
-        }
-
-        if !(is_optifine_found
-            || is_forge_found
-            || is_neo_forge_found
-            || is_liteloader_found
-            || is_fabric_found
-            || is_quilt_found
-            || is_cleanroom_found
-            || is_babric_found)
-        {
-            if main_class == "net.minecraft.launchwrapper.Launch" {
-                return vec![ModloaderInfo {
-                    r#type: ModloaderType::Vanilla,
-                    version: String::new(),
-                }];
-            }
-        }
-        if types.is_empty() {
-            return vec![ModloaderInfo {
-                r#type: ModloaderType::Unknown,
-                version: "Unknown".to_string(),
-            }];
-        }
-
-        types
+        let library_names: Vec<String> = meta.libraries.iter().map(|l| l.name.clone()).collect();
+        let game_arguments: Vec<String> = match &meta.arguments {
+            Some(VersionArguments::New { game, .. }) => game
+                .iter()
+                .filter_map(|arg| match arg {
+                    ArgumentItem::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        loader_detect::detect_loaders(
+            &library_names,
+            &meta.main_class,
+            &meta.id,
+            meta.inherits_from.as_deref(),
+            &game_arguments,
+        )
     }
 
     /// 获取主客户端 jar 路径（源：GetJarPath）。
@@ -878,19 +640,6 @@ impl VersionLocator for DefaultVersionLocator {
         let meta = self.get_meta_from_json(json_data)?;
         self.get_miss_assets(&meta).await
     }
-}
-
-/// 加载器版本提取（源 GetModloaderType 内 5 处相同的内联逻辑：
-/// 坐标第 3 段含 '-' 且 Split 恰好 2 段时取第 2 段，否则取整段。
-/// 纯提取重构，行为逐字一致，非简化）
-fn mod_version_from(part: &str) -> String {
-    if let Some((_, second)) = part.split_once('-') {
-        // C# `Split('-')` 长度 == 2 ⇔ 恰好一个 '-'
-        if !second.contains('-') {
-            return second.to_string();
-        }
-    }
-    part.to_string()
 }
 
 /// 计算目录总大小（源：CalculateVersionSize，static → 模块级函数）。

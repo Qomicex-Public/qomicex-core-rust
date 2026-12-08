@@ -44,6 +44,7 @@ use crate::services::expansion::curseforge::query::CurseForgeBase;
 use crate::services::expansion::ftb::query::FtbBase;
 use crate::services::expansion::modrinth::query::ModrinthBase;
 use crate::services::local::factory::DefaultLocalResourcesFactory;
+use crate::services::version::loader_detect;
 
 /// JNI 侧自建 client 也走统一 `NetworkConfig`（proxy/TLS/connect/read timeout），
 /// 避免 Android 端请求停滞时无限挂起。
@@ -176,174 +177,12 @@ fn resolve_game_version(
     id.to_string()
 }
 
-/// 加载器检测（对齐后端 DetectLoaders：libraries → arguments → mainClass → id 猜测）。
-fn detect_loaders(
-    root: &Value,
-    main_class: &str,
-    id: &str,
-    inherits_from: Option<&str>,
-) -> Vec<(String, String)> {
-    let mut fabric_ver: Option<String> = None;
-    let mut quilt_ver: Option<String> = None;
-    let mut forge_ver: Option<String> = None;
-    let mut neo_ver: Option<String> = None;
-    let mut lite_ver: Option<String> = None;
-    let mut opti_ver: Option<String> = None;
-    let mut cleanroom_ver: Option<String> = None;
-    let mut has_legacy_fabric = false;
-    let mut has_babric = false;
-
-    if let Some(libs) = root.get("libraries").and_then(|l| l.as_array()) {
-        for lib in libs {
-            let name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let parts: Vec<&str> = name.split(':').collect();
-            if parts.len() < 3 {
-                continue;
-            }
-            let (group, artifact, version) = (parts[0], parts[1], parts[2]);
-            if group.contains("legacyfabric") {
-                has_legacy_fabric = true;
-            }
-            if group.eq_ignore_ascii_case("babric") {
-                has_babric = true;
-            }
-            if cleanroom_ver.is_none() && artifact == "cleanroom" {
-                cleanroom_ver = Some(version.to_string());
-            }
-            if fabric_ver.is_none() && (artifact == "fabric" || artifact == "fabric-loader") {
-                fabric_ver = Some(version.to_string());
-            }
-            if quilt_ver.is_none() && (artifact == "quilt" || artifact == "quilt-loader") {
-                quilt_ver = Some(version.to_string());
-            }
-            if lite_ver.is_none() && artifact == "liteloader" {
-                lite_ver = Some(version.to_string());
-            }
-            if opti_ver.is_none() && artifact == "optifine" {
-                opti_ver = Some(version.to_string());
-            }
-            if forge_ver.is_none() && artifact == "fmlloader" {
-                let vv: Vec<&str> = version.split('-').collect();
-                forge_ver = if vv.len() >= 2 {
-                    Some(vv[1].to_string())
-                } else {
-                    Some(version.to_string())
-                };
-            }
-            if neo_ver.is_none() && artifact == "neoforge" {
-                neo_ver = Some(version.to_string());
-            }
-        }
-    }
-
-    // --fml.neoForgeVersion / --fml.forgeVersion from arguments.game
-    if let Some(game_args) = root
-        .get("arguments")
-        .and_then(|a| a.get("game"))
-        .and_then(|g| g.as_array())
-    {
-        for i in 0..game_args.len() {
-            let next = game_args.get(i + 1).and_then(|x| x.as_str());
-            let next = next.filter(|v| !v.is_empty() && !v.starts_with("--"));
-            match game_args[i].as_str() {
-                Some("--fml.neoForgeVersion") => {
-                    if let Some(v) = next {
-                        if neo_ver.is_none() {
-                            neo_ver = Some(v.to_string());
-                        }
-                        break;
-                    }
-                }
-                Some("--fml.forgeVersion") => {
-                    if let Some(v) = next {
-                        if forge_ver.is_none() {
-                            forge_ver = Some(v.to_string());
-                        }
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut loaders: Vec<(String, String)> = Vec::new();
-    if let Some(v) = fabric_ver {
-        if has_legacy_fabric {
-            loaders.push(("LegacyFabric".to_string(), v));
-        } else if has_babric {
-            loaders.push(("Babric".to_string(), v));
-        } else {
-            loaders.push(("Fabric".to_string(), v));
-        }
-    }
-    if let Some(v) = cleanroom_ver {
-        loaders.push(("Cleanroom".to_string(), v));
-    }
-    if let Some(v) = quilt_ver {
-        loaders.push(("Quilt".to_string(), v));
-    }
-    if let Some(v) = lite_ver {
-        loaders.push(("LiteLoader".to_string(), v));
-    }
-    if let Some(v) = opti_ver {
-        loaders.push(("OptiFine".to_string(), v));
-    }
-    if let Some(v) = forge_ver {
-        loaders.push(("Forge".to_string(), v));
-    }
-    if let Some(v) = neo_ver {
-        loaders.push(("NeoForge".to_string(), v));
-    }
-
-    // mainClass 兜底
-    if loaders.is_empty() {
-        let mc = main_class.to_lowercase();
-        if mc.contains("fabricmc") {
-            if id.contains("babric") {
-                loaders.push(("Babric".to_string(), String::new()));
-            } else if id.contains("legacyfabric") {
-                loaders.push(("LegacyFabric".to_string(), String::new()));
-            } else {
-                loaders.push(("Fabric".to_string(), String::new()));
-            }
-        } else if mc.contains("outlands") {
-            loaders.push(("Cleanroom".to_string(), String::new()));
-        } else if mc.contains("quiltmc") {
-            loaders.push(("Quilt".to_string(), String::new()));
-        } else if mc.contains("neoforge") || mc.contains("cpw.mods") {
-            loaders.push(("NeoForge".to_string(), String::new()));
-        } else if mc.contains("minecraftforge") || mc.contains("forge") {
-            loaders.push(("Forge".to_string(), String::new()));
-        }
-    }
-
-    // inheritsFrom != id 时按 id 命名猜测
-    if loaders.is_empty() && matches!(inherits_from, Some(v) if v != id) {
-        let lower = id.to_lowercase();
-        let guess = if lower.contains("-forge-") {
-            Some("Forge")
-        } else if lower.contains("-fabric-") {
-            Some("Fabric")
-        } else if lower.contains("-quilt-") {
-            Some("Quilt")
-        } else if lower.contains("-neoforge-") {
-            Some("NeoForge")
-        } else if lower.contains("-cleanroom") {
-            Some("Cleanroom")
-        } else if lower.contains("-legacyfabric-") {
-            Some("LegacyFabric")
-        } else if lower.contains("-babric-") {
-            Some("Babric")
-        } else {
-            None
-        };
-        if let Some(g) = guess {
-            loaders.push((g.to_string(), id.to_string()));
-        }
-    }
-
-    loaders
+/// 加载器检测（委托 `services::version::loader_detect` 的共享实现）。
+fn detect_loaders(root: &Value) -> Vec<(String, String)> {
+    loader_detect::detect_loaders_from_json(root)
+        .into_iter()
+        .map(|m| (m.r#type.as_str().to_string(), m.version))
+        .collect()
 }
 
 /// 扫描指定游戏根目录下的已装版本。返回对齐前端 ScanVersionsResponse 的 JSON 字符串。
@@ -389,7 +228,7 @@ fn scan_versions_impl(game_root: &str) -> Value {
                         continue;
                     }
 
-                    if let Some((id, inherits_from, mc_version, client_version, main_class)) =
+                    if let Some((id, inherits_from, mc_version, client_version, _main_class)) =
                         parse_version_json(&json_path, &name)
                     {
                         let text = std::fs::read_to_string(&json_path).unwrap_or_default();
@@ -402,8 +241,7 @@ fn scan_versions_impl(game_root: &str) -> Value {
                             client_version.as_deref(),
                             mc_version.as_deref(),
                         );
-                        let loaders =
-                            detect_loaders(&root, &main_class, &id, inherits_from.as_deref());
+                        let loaders = detect_loaders(&root);
                         let loaders_json: Vec<Value> = loaders
                             .iter()
                             .map(|(t, v)| json!({"type": t, "version": v}))
