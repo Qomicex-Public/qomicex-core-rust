@@ -168,32 +168,43 @@ impl MicrosoftAuthProvider {
         &self,
         mc_token: &str,
     ) -> Result<Option<(String, String)>, String> {
-        let resp = self
-            .http
-            .get("https://api.minecraftservices.com/minecraft/profile")
-            .bearer_auth(mc_token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        fetch_minecraft_profile(&self.http, mc_token).await
+    }
+}
 
-        if !resp.status().is_success() {
-            return Ok(None);
+/// 查询 Minecraft 角色档案，返回 `(uuid, name)`。
+///
+/// 非 2xx / JSON 解析失败 / id 或 name 为空 → `Ok(None)`；网络异常 → `Err`。
+/// 后端 `/auth/microsoft/info` 直接复用，避免第二份同样的请求与解析逻辑。
+pub async fn fetch_minecraft_profile(
+    http: &reqwest::Client,
+    mc_token: &str,
+) -> Result<Option<(String, String)>, String> {
+    let resp = http
+        .get("https://api.minecraftservices.com/minecraft/profile")
+        .bearer_auth(mc_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    Ok(parse_minecraft_profile(&body))
+}
+
+/// 解析 profile JSON；非对象、缺 id/name、空 id/name → None。
+fn parse_minecraft_profile(body: &str) -> Option<(String, String)> {
+    let data = parse_object(body)?;
+    let id = data.get("id").and_then(|v| v.as_str());
+    let name = data.get("name").and_then(|v| v.as_str());
+
+    match (id, name) {
+        (Some(id), Some(name)) if !id.is_empty() && !name.is_empty() => {
+            Some((id.to_string(), name.to_string()))
         }
-        let body = resp.text().await.map_err(|e| e.to_string())?;
-
-        let data: Value = match parse_object(&body) {
-            Some(v) => v,
-            None => return Ok(None),
-        };
-        let id = data.get("id").and_then(|v| v.as_str());
-        let name = data.get("name").and_then(|v| v.as_str());
-
-        match (id, name) {
-            (Some(id), Some(name)) if !id.is_empty() && !name.is_empty() => {
-                Ok(Some((id.to_string(), name.to_string())))
-            }
-            _ => Ok(None),
-        }
+        _ => None,
     }
 }
 
@@ -508,4 +519,23 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_minecraft_profile_requires_id_and_name() {
+        assert_eq!(
+            parse_minecraft_profile(r#"{"id":"abc","name":"Steve"}"#),
+            Some(("abc".to_string(), "Steve".to_string()))
+        );
+        assert_eq!(parse_minecraft_profile(r#"{"id":"abc"}"#), None);
+        assert_eq!(parse_minecraft_profile(r#"{"name":"Steve"}"#), None);
+        assert_eq!(parse_minecraft_profile(r#"{"id":"","name":"Steve"}"#), None);
+        assert_eq!(parse_minecraft_profile(r#"{"id":"abc","name":""}"#), None);
+        assert_eq!(parse_minecraft_profile("[]"), None);
+        assert_eq!(parse_minecraft_profile("not json"), None);
+    }
 }
