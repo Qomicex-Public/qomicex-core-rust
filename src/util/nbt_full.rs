@@ -160,10 +160,16 @@ pub enum NbtError {
     /// （BinaryReader 各 Read 的 EndOfStreamException）
     #[error("Unexpected end of stream while reading NBT string.")]
     UnexpectedEndOfStream,
+    /// 嵌套深度超过 `MAX_DEPTH`（原 world_view 解析器同阈值；防栈溢出）
+    #[error("NBT nesting depth exceeds {0}.")]
+    TooDeep(usize),
     /// 源 IO 异常（BinaryWriter 写失败 IOException / File 读写失败）
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
+
+/// 读取时的最大嵌套深度（与 world_view 旧解析器一致：depth > 64 拒绝）
+const MAX_DEPTH: usize = 64;
 
 /// 读取 NBT：gzip 魔数探测（0x1F 0x8B，前 2 字节不足 2 字节视为非 gzip）→
 /// gzip 解压读取，否则原样读取（源 stream.Read 后复位 Position 语义等价整块字节判定）。
@@ -193,10 +199,11 @@ fn read_root_compound<R: Read>(reader: &mut R) -> Result<NbtCompound, NbtError> 
     }
     // 源 `_ = ReadString(reader);`：根名称读出后丢弃
     read_string(reader)?;
-    read_compound_payload(reader)
+    read_compound_payload(reader, 0)
 }
 
-/// 对应源 WriteRootCompound：写 Compound 类型、空名称、负载
+/// 对应源 WriteRootCompound：写 Compound 类型、空名称、负载。
+/// 写入不设深度限制：输入是内存中已构建的树，外部数据须先经 `read`（受 `MAX_DEPTH` 约束）。
 fn write_root_compound<W: Write>(writer: &mut W, root: &NbtCompound) -> Result<(), NbtError> {
     writer.write_all(&[TAG_COMPOUND])?;
     write_string(writer, "")?;
@@ -204,7 +211,10 @@ fn write_root_compound<W: Write>(writer: &mut W, root: &NbtCompound) -> Result<(
 }
 
 /// 对应源 ReadCompoundPayload：循环读类型，End 结束；否则读名称 + 负载
-fn read_compound_payload<R: Read>(reader: &mut R) -> Result<NbtCompound, NbtError> {
+fn read_compound_payload<R: Read>(reader: &mut R, depth: usize) -> Result<NbtCompound, NbtError> {
+    if depth > MAX_DEPTH {
+        return Err(NbtError::TooDeep(depth));
+    }
     let mut compound = NbtCompound::new();
     loop {
         let tag_type = read_u8(reader)?;
@@ -212,14 +222,21 @@ fn read_compound_payload<R: Read>(reader: &mut R) -> Result<NbtCompound, NbtErro
             return Ok(compound);
         }
         let name = read_string(reader)?;
-        let value = read_tag_payload(reader, tag_type)?;
+        let value = read_tag_payload(reader, tag_type, depth + 1)?;
         compound.insert(name, value);
     }
 }
 
 /// 对应源 ReadTagPayload 的 switch（源缺 ByteArray 分支，见模块头；其余未知类型 →
 /// switch default 抛 InvalidDataException）
-fn read_tag_payload<R: Read>(reader: &mut R, tag_type: u8) -> Result<NbtValue, NbtError> {
+fn read_tag_payload<R: Read>(
+    reader: &mut R,
+    tag_type: u8,
+    depth: usize,
+) -> Result<NbtValue, NbtError> {
+    if depth > MAX_DEPTH {
+        return Err(NbtError::TooDeep(depth));
+    }
     match tag_type {
         TAG_BYTE => Ok(NbtValue::Byte(read_u8(reader)?)),
         TAG_SHORT => Ok(NbtValue::Short(read_i16_big_endian(reader)?)),
@@ -229,8 +246,8 @@ fn read_tag_payload<R: Read>(reader: &mut R, tag_type: u8) -> Result<NbtValue, N
         TAG_DOUBLE => Ok(NbtValue::Double(read_f64_big_endian(reader)?)),
         TAG_BYTE_ARRAY => Ok(NbtValue::ByteArray(read_byte_array_payload(reader)?)),
         TAG_STRING => Ok(NbtValue::String(read_string(reader)?)),
-        TAG_LIST => Ok(NbtValue::List(read_list_payload(reader)?)),
-        TAG_COMPOUND => Ok(NbtValue::Compound(read_compound_payload(reader)?)),
+        TAG_LIST => Ok(NbtValue::List(read_list_payload(reader, depth)?)),
+        TAG_COMPOUND => Ok(NbtValue::Compound(read_compound_payload(reader, depth)?)),
         TAG_INT_ARRAY => Ok(NbtValue::IntArray(read_int_array_payload(reader)?)),
         TAG_LONG_ARRAY => Ok(NbtValue::LongArray(read_long_array_payload(reader)?)),
         _ => Err(NbtError::UnsupportedNbtTagType(tag_type)),
@@ -240,7 +257,7 @@ fn read_tag_payload<R: Read>(reader: &mut R, tag_type: u8) -> Result<NbtValue, N
 /// 对应源 ReadListPayload：元素类型 + 大端 i32 长度；长度负数抛异常；
 /// 元素类型任意（源经 ReadTagPayload 递归分派，与 B2 NbtIO 的
 /// 仅 Compound 元素约束不同——此处按源 Saves.cs 语义）
-fn read_list_payload<R: Read>(reader: &mut R) -> Result<NbtList, NbtError> {
+fn read_list_payload<R: Read>(reader: &mut R, depth: usize) -> Result<NbtList, NbtError> {
     let element_type = read_u8(reader)?;
     let length = read_i32_big_endian(reader)?;
     if length < 0 {
@@ -248,7 +265,7 @@ fn read_list_payload<R: Read>(reader: &mut R) -> Result<NbtList, NbtError> {
     }
     let mut items = Vec::with_capacity(length as usize);
     for _ in 0..length {
-        items.push(read_tag_payload(reader, element_type)?);
+        items.push(read_tag_payload(reader, element_type, depth + 1)?);
     }
     Ok(NbtList {
         element_type,
