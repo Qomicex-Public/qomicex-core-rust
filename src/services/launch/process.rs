@@ -11,7 +11,7 @@
 //!   ParseGameJson，另含 catch 块使用的 GetDataDir）
 //!
 //! 协同契约（假定 jvm_args.rs 提供，签名详见翻译日志 p34）：
-//! - `select_params(&self, options: &LaunchOptions) -> Result<String, Error>`
+//! - `select_params(&self, options: &LaunchOptions) -> Result<Vec<String>, Error>`
 //! - `get_jvm_params(&self, options: &LaunchOptions) -> Result<Vec<String>, Error>`
 //! - `normalize_arg(&self, value: &str) -> String`
 //! - GameRoot 覆盖统一约定：源在 LaunchAsync 开头持久修改 `_gameDir` 字段（originalGameDir
@@ -269,7 +269,7 @@ impl LaunchExecutor {
         if let Some(cb) = options.on_stage.as_ref() {
             cb("params");
         }
-        let params_str = self.select_params(options)?;
+        let params = self.select_params(options)?;
 
         // 源：FileName = NormalizeArg(launchOptions.JavaOptions?.JavaPath ?? "java")
         let java_path = options
@@ -291,13 +291,13 @@ impl LaunchExecutor {
         };
 
         // 源：Console.Error.WriteLine($"> {NormalizeArg(...)} {paramsStr}")
-        eprintln!("> {} {}", file_name, params_str);
+        eprintln!("> {} {}", file_name, params.join(" "));
 
         // 源：ProcessStartInfo{ UseShellExecute=false, RedirectStandardOutput=true,
         //      RedirectStandardError=true, CreateNoWindow=true } + process.Start()
-        // 参数整串按 .NET/Windows 命令行解析规则切分（split_command_line）
+        // 参数已是 argv：直接传数组，不能再 join 后切分（含空格的单个参数会被拆开）。
         let mut cmd = tokio::process::Command::new(&file_name);
-        cmd.args(split_command_line(&params_str))
+        cmd.args(&params)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .current_dir(&working_dir);

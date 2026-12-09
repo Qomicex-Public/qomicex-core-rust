@@ -38,7 +38,6 @@ use crate::models::launch::LaunchOptions;
 use crate::models::params_meta::ParamEntry;
 use crate::models::version_metadata::Library;
 use crate::services::version::locator::DefaultVersionLocator;
-use crate::util::file_helper::format_dir_path;
 use crate::util::lib_helper::{
     check_libs_ver, dedup_libs_by_path, is_class_path, is_rule_suitable, maven_to_path,
     merge_libraries, remove_conflicting_libraries,
@@ -107,10 +106,13 @@ impl LaunchExecutor {
         }
     }
 
-    /// 拼接完整启动参数字符串（源：SelectParams，353-482 行）。
+    /// 生成完整启动参数数组（源：SelectParams，353-482 行）。
     /// 顺序逐字保留：JVM → mainClass → 游戏参数 → assetIndex → 账户 → classpath →
     /// 主 jar（Forge/NeoForge 跳过逻辑）→ 版本隔离目录 → OptiFine 兼容改写 → 令牌替换。
-    pub(crate) fn select_params(&self, options: &LaunchOptions) -> Result<String, Error> {
+    ///
+    /// 返回 argv 数组而非整串：元素里带空格的参数（如 `-Dfoo=a b`）必须原样传递，
+    /// 任何后续 `join` + 重新切词都会把它拆坏。
+    pub(crate) fn select_params(&self, options: &LaunchOptions) -> Result<Vec<String>, Error> {
         let game_dir = self.effective_game_dir(options);
         let mut param_list: Vec<String> = Vec::new();
         let config = self.parse_game_json(&game_dir, &options.version)?;
@@ -296,9 +298,9 @@ impl LaunchExecutor {
             param_list.push("optifine.OptiFineForgeTweaker".to_string());
         }
 
-        // 替换参数（源 459-480 行，令牌与顺序逐字保留）
-        let mut param_string = param_list.join(" ");
-
+        // 替换参数（源 459-480 行，令牌与顺序逐字保留）。
+        // 逐元素替换而非先 join：返回值是 argv，含空格的值必须留在同一元素里，
+        // 不能再经过一次命令行切分（那会把 `-Dfoo=a b` 拆成两个参数）。
         let max_memory = options
             .java_options
             .as_ref()
@@ -339,48 +341,51 @@ impl LaunchExecutor {
             .as_ref()
             .and_then(|a| a.authlib_injector_param.clone());
 
-        param_string = param_string
-            .replace("${max_memory}", &max_memory.to_string())
-            .replace(
-                "${natives_directory}",
-                &normalize_arg(&format_dir_path(natives_dir.trim_end_matches(separator))),
-            )
-            .replace("${launcher_name}", &normalize_arg(&self.launch_name))
-            .replace("${classpath_separator}", separator)
-            .replace(
-                "${game_assets}",
-                &normalize_arg(&format_dir_path(game_assets.trim_end_matches(separator))),
-            )
-            .replace("${uuid}", &uuid)
-            .replace("${user_properties}", "{}")
-            .replace("${version_type}", &normalize_arg(&self.launch_name))
-            .replace("${user_type}", login_mode)
-            .replace("${auth_access_token}", &normalize_arg(&access_token))
-            .replace("${assets_index_name}", &normalize_arg(&assets_index))
-            .replace("${assets_root}", &format_dir_path(&game_assets))
-            .replace("${classpath}", &normalize_arg(&cp_libs_str))
-            .replace(
-                "${game_directory}",
-                &normalize_arg(&format_dir_path(
+        let replace_tokens = |value: &str| {
+            value
+                .replace("${max_memory}", &max_memory.to_string())
+                .replace(
+                    "${natives_directory}",
+                    natives_dir.trim_end_matches(separator),
+                )
+                .replace("${launcher_name}", &self.launch_name)
+                .replace("${classpath_separator}", separator)
+                .replace("${game_assets}", game_assets.trim_end_matches(separator))
+                .replace("${uuid}", &uuid)
+                .replace("${user_properties}", "{}")
+                .replace("${version_type}", &self.launch_name)
+                .replace("${user_type}", login_mode)
+                .replace("${auth_access_token}", &access_token)
+                .replace("${assets_index_name}", &assets_index)
+                .replace("${assets_root}", &game_assets)
+                .replace("${classpath}", &cp_libs_str)
+                .replace(
+                    "${game_directory}",
                     game_version_dir.trim_end_matches(separator),
-                )),
-            )
-            .replace("${version_name}", &format!("\"{}\"", options.version))
-            .replace("${auth_uuid}", &uuid)
-            .replace("${auth_player_name}", &player_name)
-            .replace(
-                "${library_directory}",
-                &format_dir_path(libraries_dir.trim_end_matches(separator)),
-            )
-            .replace("${launcher_version}", "23")
-            // 源：`Replace("${authlib_injector_param}", options.AuthOptions?.AuthlibInjectorParam)`
-            // C# 对 null 替换值抛 ArgumentNullException；Rust 以空串替换（见日志 ⚠️ 偏差）
-            .replace(
-                "${authlib_injector_param}",
-                authlib_injector_param.as_deref().unwrap_or_default(),
-            );
+                )
+                .replace("${version_name}", &options.version)
+                .replace("${auth_uuid}", &uuid)
+                .replace("${auth_player_name}", &player_name)
+                .replace(
+                    "${library_directory}",
+                    libraries_dir.trim_end_matches(separator),
+                )
+                .replace("${launcher_version}", "23")
+                // 源：`Replace("${authlib_injector_param}", options.AuthOptions?.AuthlibInjectorParam)`
+                // C# 对 null 替换值抛 ArgumentNullException；Rust 以空串替换（见日志 ⚠️ 偏差）
+                .replace(
+                    "${authlib_injector_param}",
+                    authlib_injector_param.as_deref().unwrap_or_default(),
+                )
+        };
 
-        Ok(param_string)
+        for param in &mut param_list {
+            *param = replace_tokens(param);
+        }
+        // 旧流程靠 split_command_line 丢弃空段；直接传 argv 时在这里同等处理。
+        param_list.retain(|param| !param.is_empty());
+
+        Ok(param_list)
     }
 
     /// 获取 classpath 库列表（源：GetClassPath，484-519 行）
@@ -539,14 +544,11 @@ impl LaunchExecutor {
             // 与源 Environment.OSVersion.Version.Major 语义一致；读取失败按 0 处理
             // （Windows 7/8/8.1 源不加这两个参数）
             if cfg!(windows) && windows_major_version().unwrap_or(0) >= 10 {
-                jvm_list.push("-Dos.name=\"Windows 10\"".to_string());
-                jvm_list.push("-Dos.version=\"10.0\"".to_string());
+                jvm_list.push("-Dos.name=Windows 10".to_string());
+                jvm_list.push("-Dos.version=10.0".to_string());
             }
 
-            jvm_list.push(format!(
-                "-Dminecraft.launcher.brand=\"{}\"",
-                self.launch_name
-            ));
+            jvm_list.push(format!("-Dminecraft.launcher.brand={}", self.launch_name));
             jvm_list.push("-Dminecraft.launcher.version=23".to_string());
         }
 
@@ -604,7 +606,7 @@ impl LaunchExecutor {
                     match &entry.value {
                         Value::String(s) => {
                             if !s.contains("-Dos.version=") && !s.contains("-Dos.name=") {
-                                jvm_list.push(normalize_arg(s));
+                                jvm_list.push(s.to_string());
                             }
                         }
                         Value::Array(items) => {
@@ -617,7 +619,7 @@ impl LaunchExecutor {
                                     });
                                 };
                                 if !s.contains("-Dos.version=") && !s.contains("-Dos.name=") {
-                                    jvm_list.push(normalize_arg(s));
+                                    jvm_list.push(s.to_string());
                                 }
                             }
                         }
@@ -627,7 +629,7 @@ impl LaunchExecutor {
                 }
             } else if let Some(s) = element.as_str() {
                 if !s.contains("-Dos.version=") && !s.contains("-Dos.name=") {
-                    jvm_list.push(normalize_arg(s));
+                    jvm_list.push(s.to_string());
                 }
             }
         }
@@ -710,7 +712,7 @@ impl LaunchExecutor {
                             }
                         }
                         match &entry.value {
-                            Value::String(s) => game_list.push(normalize_arg(s)),
+                            Value::String(s) => game_list.push(s.to_string()),
                             Value::Array(items) => {
                                 for v in items {
                                     // 源 `v.GetString()!`：非字符串元素 → null → NRE
@@ -720,14 +722,14 @@ impl LaunchExecutor {
                                             source: None,
                                         });
                                     };
-                                    game_list.push(normalize_arg(s));
+                                    game_list.push(s.to_string());
                                 }
                             }
                             // 源：value 为其他 ValueKind 时两分支均不进入
                             _ => {}
                         }
                     } else if let Some(s) = element.as_str() {
-                        game_list.push(normalize_arg(s));
+                        game_list.push(s.to_string());
                     }
                 }
             }
@@ -749,11 +751,11 @@ impl LaunchExecutor {
                 }
             }
         }
-        let normalized_world = normalize_arg(options.join_world.as_deref().unwrap_or(""));
-        if !normalized_world.is_empty() {
+        let world = options.join_world.clone().unwrap_or_default();
+        if !world.is_empty() {
             if is_quick_play_supported(config.asset_index_id.as_deref()) {
                 game_list.push("--quickPlaySingleplayer".to_string());
-                game_list.push(normalized_world);
+                game_list.push(world);
             }
         }
 
@@ -868,9 +870,8 @@ pub(crate) fn name_to_uuid(name: &str) -> String {
 /// 含空格且首尾均非双引号 → 加双引号
 /// 追加启动器注入的游戏参数。
 ///
-/// `split_command_line` 按所有空白字符拆分，而 [`normalize_arg`] 只识别 ASCII 空格：
-/// 含其它空白（如制表符）的整段必须自己加引号；空条目直接丢弃，否则会变成无法解析的
-/// 空标记。
+/// 返回值是 argv：含空白的参数整体作为**一个元素**保留，不再加引号（旧的
+/// `split_command_line` 二次切分已移除，引号会原样传给子进程）；空条目直接丢弃。
 fn append_extra_game_args(game_list: &mut Vec<String>, options: &LaunchOptions) {
     let Some(extra) = &options.extra_game_args else {
         return;
@@ -880,11 +881,7 @@ fn append_extra_game_args(game_list: &mut Vec<String>, options: &LaunchOptions) 
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.chars().any(char::is_whitespace) && !trimmed.starts_with('"') {
-            game_list.push(format!("\"{trimmed}\""));
-        } else {
-            game_list.push(normalize_arg(trimmed));
-        }
+        game_list.push(trimmed.to_string());
     }
 }
 
@@ -1109,9 +1106,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 含非 ASCII 空白的参数必须整体加引号；空条目直接丢弃。
+    /// 含空白的参数整体作为一个 argv 元素保留（不再加引号，core 不再二次切词）；
+    /// 空条目直接丢弃。
     #[test]
-    fn extra_game_args_quote_whitespace_and_drop_empty() {
+    fn extra_game_args_keep_whitespace_and_drop_empty() {
         let dir = std::env::temp_dir().join(format!(
             "qomicex-extra-args-quote-{}-{:?}",
             std::process::id(),
@@ -1138,7 +1136,46 @@ mod tests {
             ..Default::default()
         };
         let args = executor.get_game_params(&options).unwrap();
-        assert_eq!(&args[args.len() - 2..], ["--title", "\"a\tb\""]);
+        assert_eq!(&args[args.len() - 2..], ["--title", "a\tb"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 主仓切好的 argv 必须原样传到子进程：含空格的单个参数经
+    /// `select_params` 后仍是同一个元素（PR #491：曾被 join + 二次切分拆成两个）。
+    #[test]
+    fn select_params_keeps_argv_elements_with_spaces_intact() {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-select-params-args-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let version_dir = dir.join("versions").join("1.20.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.20.1.json"),
+            r#"{"id":"1.20.1","type":"release","mainClass":"net.minecraft.client.main.Main",
+                "releaseTime":"2023-06-12T00:00:00+00:00","time":"2023-06-12T00:00:00+00:00",
+                "arguments":{"jvm":[],"game":[]},"assetIndex":{"id":"1","sha1":"","size":0,"totalSize":0,"url":""},"libraries":[]}"#,
+        )
+        .unwrap();
+        // select_params 要求主 jar 存在，否则会走 inherits 分支报错。
+        std::fs::write(version_dir.join("1.20.1.jar"), b"").unwrap();
+
+        let executor =
+            LaunchExecutor::new("Qomicex".to_string(), dir.to_string_lossy().into_owned());
+        let options = crate::models::launch::LaunchOptions {
+            version: "1.20.1".to_string(),
+            java_options: Some(crate::models::launch::JavaOptions {
+                extra_jvm_args: Some(vec!["-Dfoo=a b".to_string()]),
+                max_memory_mb: 512,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let args = executor.select_params(&options).unwrap();
+        assert!(args.iter().any(|a| a == "-Dfoo=a b"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "-Dfoo=a"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "b"), "{args:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
