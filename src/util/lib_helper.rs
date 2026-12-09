@@ -145,6 +145,23 @@ pub fn dedup_libs_by_path(libs: Vec<Library>) -> Vec<Library> {
     result
 }
 
+/// 合并启动器注入的额外库（非源函数，`LaunchOptions.extra_libraries`）：
+/// name 完全相同则原地覆盖，否则追加到末尾。
+pub fn merge_libraries(lib_list: &mut Vec<Library>, extra: &[Library]) {
+    for lib in extra {
+        let mut replaced = false;
+        for existing in lib_list.iter_mut() {
+            if existing.name == lib.name {
+                *existing = lib.clone();
+                replaced = true;
+            }
+        }
+        if !replaced {
+            lib_list.push(lib.clone());
+        }
+    }
+}
+
 /// 移除 -all 聚合库与其独立拆分库之间的版本冲突（对应 LibHelper.RemoveConflictingLibraries）
 /// 规则：对 artifactId 以 "-all" 结尾的库，若存在同 groupId 的对应独立库（baseCoord: 前缀），
 /// 且独立库版本更高，则移除聚合库。C# 经 Trace.WriteLine 输出日志，Rust 使用 eprintln!。

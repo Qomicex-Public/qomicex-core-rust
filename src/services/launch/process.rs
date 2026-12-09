@@ -46,7 +46,9 @@ use crate::models::version_metadata::Library;
 use crate::services::launch::jvm_args::LaunchExecutor;
 use crate::services::version::locator::DefaultVersionLocator;
 use crate::util::file_helper::unzip;
-use crate::util::lib_helper::{check_libs_ver, is_natives, is_rule_suitable, maven_to_path};
+use crate::util::lib_helper::{
+    check_libs_ver, is_natives, is_rule_suitable, maven_to_path, merge_libraries,
+};
 use crate::util::platform::{get_arch, get_current_arch, get_current_os_name};
 
 /// 一行游戏进程输出（供启动器后端实时日志推送）。
@@ -599,10 +601,18 @@ impl LaunchExecutor {
             if let Some(inherits) = meta.inherits_from.as_deref().filter(|s| !s.is_empty()) {
                 let inherited_options = LaunchOptions {
                     version: inherits.to_string(),
+                    extra_libraries: None, // 同 get_class_path：只在根版本合并一次
                     ..options.clone()
                 };
                 lib_list.append(&mut self.get_natives(&inherited_options));
             }
+        }
+
+        // 启动器注入的额外库同样参与 natives 解压：先按 name 覆盖，再只保留 natives 角色
+        // （先合并才能覆盖掉上游 natives 条目；覆盖项本身不是 natives 时按普通 classpath 库处理）
+        if let Some(extra) = &options.extra_libraries {
+            merge_libraries(&mut lib_list, extra);
+            lib_list.retain(|lib| is_natives(lib));
         }
 
         check_libs_ver(lib_list)
@@ -944,5 +954,61 @@ mod tests {
             .expect("bus closed");
         assert_eq!(ev.pid, 4321);
         assert_eq!(ev.code, 3);
+    }
+
+    /// 额外库参与 natives 解压：只取 natives 角色（同名覆盖），普通库不进 natives 列表；
+    /// 同名覆盖发生在角色筛选之前，非 natives 的覆盖项会把上游 natives 条目一并顶掉。
+    #[test]
+    fn get_natives_includes_extra_natives_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-extra-natives-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let version_dir = dir.join("versions").join("1.20.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.20.1.json"),
+            r#"{"id":"1.20.1","type":"release","mainClass":"net.minecraft.client.main.Main",
+                "releaseTime":"2023-06-12T00:00:00+00:00","time":"2023-06-12T00:00:00+00:00",
+                "libraries":[
+                {"name":"org.lwjgl:lwjgl-stb:3.3.1:natives-linux-arm64","downloads":{"artifact":{"path":"org/lwjgl/lwjgl-stb/3.3.1/lwjgl-stb-3.3.1-natives-linux-arm64.jar","url":"https://example.invalid/b.jar","sha1":"","size":0}}},
+                {"name":"org.lwjgl:lwjgl-platform:2.9.4","downloads":{"classifiers":{"natives-windows":{"path":"org/lwjgl/lwjgl-platform/2.9.4/lwjgl-platform-2.9.4-natives-windows.jar","url":"https://example.invalid/c.jar","sha1":"","size":0}}},"natives":{"windows":"natives-windows"}}
+            ]}"#,
+        )
+        .unwrap();
+
+        let lib = |name: &str| Library {
+            name: name.to_string(),
+            downloads: None,
+            rules: None,
+            natives: None,
+            extract: None,
+        };
+        let executor =
+            LaunchExecutor::new("Qomicex".to_string(), dir.to_string_lossy().into_owned());
+        let options = LaunchOptions {
+            version: "1.20.1".to_string(),
+            extra_libraries: Some(vec![
+                lib("org.lwjgl:lwjgl:3.3.1"),
+                lib("org.lwjgl:lwjgl-platform:2.9.4"),
+                lib("org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64"),
+            ]),
+            ..Default::default()
+        };
+
+        let names: Vec<String> = executor
+            .get_natives(&options)
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "org.lwjgl:lwjgl-stb:3.3.1:natives-linux-arm64",
+                "org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::auth::AuthOptions;
+use crate::models::{auth::AuthOptions, version_metadata::Library};
 
 /// 启动阶段回调：core 在解压 natives / 组装启动参数前以阶段名调用
 /// （"natives" / "params"），供宿主（启动器后端）上报细分启动进度。
@@ -58,6 +58,10 @@ pub struct LaunchOptions {
     pub java_options: Option<JavaOptions>,
     pub auth_options: Option<AuthOptions>,
     pub game_root: Option<String>,
+    /// 启动器注入的额外库（如自编译的 loongarch / freebsd 兼容 lwjgl），并入 classpath：
+    /// name 完全相同则覆盖版本 JSON 的同名条目，否则追加；不参与 InheritsFrom 递归。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_libraries: Option<Vec<Library>>,
     /// 额外游戏参数（如 `--width` / `--height` / `--fullscreen`），追加在版本 JSON
     /// 生成的游戏参数之后；不参与 includesFrom 递归，避免每条继承链重复追加。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +81,7 @@ impl Default for LaunchOptions {
             java_options: None,
             auth_options: None,
             game_root: None,
+            extra_libraries: None,
             extra_game_args: None,
             on_stage: None,
         }
@@ -93,6 +98,7 @@ impl std::fmt::Debug for LaunchOptions {
             .field("java_options", &self.java_options)
             .field("auth_options", &self.auth_options)
             .field("game_root", &self.game_root)
+            .field("extra_libraries", &self.extra_libraries)
             .field("extra_game_args", &self.extra_game_args)
             .finish_non_exhaustive()
     }
@@ -107,6 +113,7 @@ impl PartialEq for LaunchOptions {
             && self.java_options == other.java_options
             && self.auth_options == other.auth_options
             && self.game_root == other.game_root
+            && self.extra_libraries == other.extra_libraries
             && self.extra_game_args == other.extra_game_args
     }
 }
