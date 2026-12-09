@@ -326,9 +326,35 @@ mod tests {
     use super::*;
     use crate::api::version::VersionLocator;
     use crate::models::download::DownloadMirror;
+    use crate::models::version_metadata::{Artifact, LibraryDownloads};
+
+    fn lib(name: &str) -> Library {
+        Library {
+            name: name.to_string(),
+            downloads: None,
+            rules: None,
+            natives: None,
+            extract: None,
+        }
+    }
+
+    fn lib_with_artifact(name: &str) -> Library {
+        Library {
+            downloads: Some(LibraryDownloads {
+                artifact: Some(Artifact {
+                    path: None,
+                    url: "https://example.invalid/compat.jar".to_string(),
+                    sha1: String::new(),
+                    size: 0,
+                }),
+                classifiers: None,
+            }),
+            ..lib(name)
+        }
+    }
 
     /// 额外库参与缺失检查：同名覆盖后不再按官方 SHA1 判定缺失（否则会回下官方包覆盖自编译库），
-    /// 新坐标正常记为缺失。
+    /// 带下载元数据的新坐标正常记为缺失。
     #[tokio::test]
     async fn extra_libraries_override_suppresses_official_sha1_miss() {
         let dir = std::env::temp_dir().join(format!(
@@ -350,16 +376,9 @@ mod tests {
         std::fs::create_dir_all(overridden.parent().unwrap()).unwrap();
         std::fs::write(&overridden, b"self-built").unwrap();
 
-        let lib = |name: &str| Library {
-            name: name.to_string(),
-            downloads: None,
-            rules: None,
-            natives: None,
-            extract: None,
-        };
         let extra = vec![
             lib("org.lwjgl:lwjgl:3.3.1"),
-            lib("org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64"),
+            lib_with_artifact("org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64"),
         ];
 
         let miss = locator
@@ -375,6 +394,36 @@ mod tests {
         assert!(Path::new(&miss[0].path).ends_with(maven_to_path(
             "org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64"
         )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 无 downloads 的额外库只能手工放置，不参与缺失判定（否则会按官方源拼 URL 下回官方构件）；
+    /// 合并后仍按 group:artifact 取最高版本，低版本不会下载。
+    #[tokio::test]
+    async fn extra_libraries_without_downloads_skipped_and_versions_deduped() {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-miss-extra-skip-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let game_root = dir.to_string_lossy().into_owned();
+        let locator = DefaultVersionLocator::new(game_root.clone(), DownloadMirror::Official);
+
+        let json = r#"{"id":"1.20.1","type":"release","mainClass":"net.minecraft.client.main.Main",
+            "releaseTime":"2023-06-12T00:00:00+00:00","time":"2023-06-12T00:00:00+00:00",
+            "libraries":[{"name":"org.lwjgl:lwjgl:3.3.1","downloads":{"artifact":{"path":"org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1.jar","url":"https://example.invalid/official.jar","sha1":"","size":1}}}]}"#;
+
+        let extra = vec![
+            lib_with_artifact("org.lwjgl:lwjgl:3.2.0"),
+            lib("org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64"),
+        ];
+
+        let miss = locator
+            .get_miss_files_from_json_with_extra(json, &extra)
+            .await
+            .unwrap();
+        assert_eq!(miss.len(), 1, "只应报官方 3.3.1: {miss:?}");
+        assert!(Path::new(&miss[0].path).ends_with(maven_to_path("org.lwjgl:lwjgl:3.3.1")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

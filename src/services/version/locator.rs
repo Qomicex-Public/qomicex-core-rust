@@ -487,6 +487,8 @@ impl VersionLocator for DefaultVersionLocator {
 
     /// 获取合并额外库后的缺失文件列表（非源方法）：额外库同名覆盖版本库条目后，
     /// 走与 `get_miss_files` 相同的库/主 Jar/资源检查。
+    /// 无 `downloads` 的额外库只能手工放置，不参与缺失判定——否则会按官方库源拼 URL，
+    /// 把同坐标的官方构件下回来顶掉自编译库。
     async fn get_miss_files_from_json_with_extra(
         &self,
         json_data: &str,
@@ -495,6 +497,15 @@ impl VersionLocator for DefaultVersionLocator {
         let meta = self.get_meta_from_json(json_data)?;
         let mut libs = self.get_libraries(&meta);
         merge_libraries(&mut libs, extra);
+        // 与 classpath 一致：同 group:artifact 取最高版本，避免下载最终会被丢弃的版本
+        let libs: Vec<Library> = check_libs_ver(libs)
+            .into_iter()
+            .filter(|lib| {
+                !extra
+                    .iter()
+                    .any(|e| e.downloads.is_none() && e.name == lib.name)
+            })
+            .collect();
         let mut miss_files = self.miss_items_of(&libs);
         if let Some(miss_main_jar) = self.get_miss_main_jar(&meta).await? {
             miss_files.push(miss_main_jar);

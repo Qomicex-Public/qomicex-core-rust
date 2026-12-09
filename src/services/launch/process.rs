@@ -608,10 +608,11 @@ impl LaunchExecutor {
             }
         }
 
-        // 启动器注入的额外库同样参与 natives 解压：同名覆盖，只取 natives 角色
+        // 启动器注入的额外库同样参与 natives 解压：先按 name 覆盖，再只保留 natives 角色
+        // （先合并才能覆盖掉上游 natives 条目；覆盖项本身不是 natives 时按普通 classpath 库处理）
         if let Some(extra) = &options.extra_libraries {
-            let natives: Vec<Library> = extra.iter().filter(|l| is_natives(l)).cloned().collect();
-            merge_libraries(&mut lib_list, &natives);
+            merge_libraries(&mut lib_list, extra);
+            lib_list.retain(|lib| is_natives(lib));
         }
 
         check_libs_ver(lib_list)
@@ -955,7 +956,8 @@ mod tests {
         assert_eq!(ev.code, 3);
     }
 
-    /// 额外库参与 natives 解压：只取 natives 角色（同名覆盖），普通库不进 natives 列表。
+    /// 额外库参与 natives 解压：只取 natives 角色（同名覆盖），普通库不进 natives 列表；
+    /// 同名覆盖发生在角色筛选之前，非 natives 的覆盖项会把上游 natives 条目一并顶掉。
     #[test]
     fn get_natives_includes_extra_natives_only() {
         let dir = std::env::temp_dir().join(format!(
@@ -970,7 +972,8 @@ mod tests {
             r#"{"id":"1.20.1","type":"release","mainClass":"net.minecraft.client.main.Main",
                 "releaseTime":"2023-06-12T00:00:00+00:00","time":"2023-06-12T00:00:00+00:00",
                 "libraries":[
-                {"name":"org.lwjgl:lwjgl-stb:3.3.1:natives-linux-arm64","downloads":{"artifact":{"path":"org/lwjgl/lwjgl-stb/3.3.1/lwjgl-stb-3.3.1-natives-linux-arm64.jar","url":"https://example.invalid/b.jar","sha1":"","size":0}}}
+                {"name":"org.lwjgl:lwjgl-stb:3.3.1:natives-linux-arm64","downloads":{"artifact":{"path":"org/lwjgl/lwjgl-stb/3.3.1/lwjgl-stb-3.3.1-natives-linux-arm64.jar","url":"https://example.invalid/b.jar","sha1":"","size":0}}},
+                {"name":"org.lwjgl:lwjgl-platform:2.9.4","downloads":{"classifiers":{"natives-windows":{"path":"org/lwjgl/lwjgl-platform/2.9.4/lwjgl-platform-2.9.4-natives-windows.jar","url":"https://example.invalid/c.jar","sha1":"","size":0}}},"natives":{"windows":"natives-windows"}}
             ]}"#,
         )
         .unwrap();
@@ -988,6 +991,7 @@ mod tests {
             version: "1.20.1".to_string(),
             extra_libraries: Some(vec![
                 lib("org.lwjgl:lwjgl:3.3.1"),
+                lib("org.lwjgl:lwjgl-platform:2.9.4"),
                 lib("org.lwjgl:lwjgl-stb:3.3.1:natives-freebsd-arm64"),
             ]),
             ..Default::default()
