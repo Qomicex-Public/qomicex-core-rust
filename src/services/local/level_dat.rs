@@ -40,6 +40,35 @@ use crate::util::nbt_full::{self, NbtCompound, NbtValue};
 /// level.dat 写前安全备份文件名
 const BACKUP_FILE: &str = "level.dat.qomicex.bak";
 
+/// level.dat 中供外部只读展示的元信息（世界名称 / 种子）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LevelInfo {
+    pub name: Option<String>,
+    pub seed: Option<i64>,
+}
+
+/// 读取 level.dat 的世界名称与种子（不做写入）。
+///
+/// 文件缺失 / 解压 / 解析失败 → `None`；`Data` 缺失 → 两个字段都为 `None`。
+/// 种子优先 `Data.WorldGenSettings.seed`，回退 `Data.RandomSeed`（旧格式）。
+pub fn read_level_info(level_dat: &Path) -> Option<LevelInfo> {
+    let bytes = std::fs::read(level_dat).ok()?;
+    let root = nbt_full::read(&bytes).ok()?;
+    let data = match root.get("Data") {
+        Some(NbtValue::Compound(data)) => data,
+        _ => return Some(LevelInfo::default()),
+    };
+    let seed = match data.get("WorldGenSettings") {
+        Some(NbtValue::Compound(w)) => get_long(w, "seed"),
+        _ => None,
+    }
+    .or_else(|| get_long(data, "RandomSeed"));
+    Some(LevelInfo {
+        name: get_string(data, "LevelName"),
+        seed,
+    })
+}
+
 /// 读取存档设置（缺失字段取默认值；level.dat 缺失/损坏 → Err）。
 pub(crate) fn read_settings(save_directory: &Path) -> Result<LevelDatSettings, Error> {
     let root = read_root(save_directory)?;
@@ -977,6 +1006,70 @@ mod tests {
         std::fs::write(dir.join("level.dat"), make_level_dat()).unwrap();
         let err = restore_from_old(&dir).expect_err("缺失 _old 应报错");
         assert!(err.to_string().contains("level.dat_old not found"));
+        cleanup(&dir);
+    }
+
+    fn write_level_dat(name: &str, data: NbtCompound) -> std::path::PathBuf {
+        let dir = temp_save_dir(name);
+        let mut root = NbtCompound::new();
+        root.insert("Data".to_string(), NbtValue::Compound(data));
+        std::fs::write(dir.join("level.dat"), nbt::write_gzip(&root).unwrap()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_level_info_name_and_worldgen_seed() {
+        let mut data = NbtCompound::new();
+        data.insert(
+            "LevelName".to_string(),
+            NbtValue::String("Info World".to_string()),
+        );
+        data.insert("RandomSeed".to_string(), NbtValue::Long(1));
+        let mut wgs = NbtCompound::new();
+        wgs.insert("seed".to_string(), NbtValue::Long(-42));
+        data.insert("WorldGenSettings".to_string(), NbtValue::Compound(wgs));
+        let dir = write_level_dat("info_wgs", data);
+
+        let info = read_level_info(&dir.join("level.dat")).expect("应读到 level.dat");
+        assert_eq!(info.name.as_deref(), Some("Info World"));
+        assert_eq!(info.seed, Some(-42));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn read_level_info_falls_back_to_random_seed() {
+        let mut data = NbtCompound::new();
+        data.insert(
+            "LevelName".to_string(),
+            NbtValue::String("Old World".to_string()),
+        );
+        data.insert("RandomSeed".to_string(), NbtValue::Long(987_654_321));
+        let dir = write_level_dat("info_random_seed", data);
+
+        let info = read_level_info(&dir.join("level.dat")).expect("应读到 level.dat");
+        assert_eq!(info.name.as_deref(), Some("Old World"));
+        assert_eq!(info.seed, Some(987_654_321));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn read_level_info_missing_fields_are_none() {
+        let dir = write_level_dat("info_missing_fields", NbtCompound::new());
+        let info = read_level_info(&dir.join("level.dat")).expect("应读到 level.dat");
+        assert_eq!(info.name, None);
+        assert_eq!(info.seed, None);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn read_level_info_missing_or_corrupt_file_is_none() {
+        let dir = temp_save_dir("info_missing_file");
+        assert!(read_level_info(&dir.join("level.dat")).is_none());
+        cleanup(&dir);
+
+        let dir = temp_save_dir("info_corrupt_file");
+        std::fs::write(dir.join("level.dat"), b"not gzip").unwrap();
+        assert!(read_level_info(&dir.join("level.dat")).is_none());
         cleanup(&dir);
     }
 }
