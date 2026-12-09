@@ -34,7 +34,9 @@ use crate::services::version::loader_detect;
 use crate::services::version::locator_miss::AssetIndexData;
 use crate::util::file_helper::validate_file_hash;
 use crate::util::json_helper;
-use crate::util::lib_helper::{check_libs_ver, is_rules_suitable, merge_libraries};
+use crate::util::lib_helper::{
+    check_libs_ver, is_rules_suitable, merge_libraries, remove_libraries,
+};
 use crate::util::version_json;
 
 /// 下载源镜像配置（源：DefaultVersionLocator 内嵌套私有类 DownloadSource；
@@ -485,18 +487,20 @@ impl VersionLocator for DefaultVersionLocator {
         self.get_miss_libraries(&meta).await
     }
 
-    /// 获取合并额外库后的缺失文件列表（非源方法）：额外库同名覆盖版本库条目后，
-    /// 走与 `get_miss_files` 相同的库/主 Jar/资源检查。
+    /// 获取合并额外库、排除指定库后的缺失文件列表（非源方法）：额外库同名覆盖版本库
+    /// 条目，`remove` 里的坐标整条移除，再走与 `get_miss_files` 相同的库/主 Jar/资源检查。
     /// 无 `downloads` 的额外库只能手工放置，不参与缺失判定——否则会按官方库源拼 URL，
     /// 把同坐标的官方构件下回来顶掉自编译库。
     async fn get_miss_files_from_json_with_extra(
         &self,
         json_data: &str,
         extra: &[Library],
+        remove: &[String],
     ) -> Result<Vec<MissFileInfo>, Error> {
         let meta = self.get_meta_from_json(json_data)?;
         let mut libs = self.get_libraries(&meta);
         merge_libraries(&mut libs, extra);
+        remove_libraries(&mut libs, remove);
         // 与 classpath 一致：同 group:artifact 取最高版本，避免下载最终会被丢弃的版本
         let libs: Vec<Library> = check_libs_ver(libs)
             .into_iter()
