@@ -17,7 +17,8 @@
 //!   保持文件行序；契约 `load()` 返回的 GameOptionsSnapshot 再转为 HashMap（模型已定案）。
 //! - 版本可用性：与后端 `services/options.rs` 同语义的**离线版本号比较**——
 //!   introducedVersion 空白 → 可用；任一侧无法按 `.` 分段解析为整数 → 可用；
-//!   否则逐段比较（缺尾按 0），`current >= introduced` → 可用。不读 manifest、不比发布日期。
+//!   否则补齐到同长度（尾部补 0）后逐段比较，`current >= introduced` → 可用
+//!   （`1.13 == 1.13.0`）。不读 manifest、不比发布日期。
 //! - 多语言描述：descriptions.json 为 `HashMap<String, HashMap<String, String>>`（外层语言键、
 //!   内层选项名键，外层键**大小写敏感**——源 `?? new Dictionary(OrdinalIgnoreCase)` 仅作用于
 //!   反序列化得 null 时的回退空字典，行为上空字典无差异）；回退链 language → "en-US" →
@@ -25,8 +26,8 @@
 //! - ValueKind：当前值是 JSON 数组 → "List"；否则按 validValues 推断 Boolean（"true,false"/
 //!   "false,true"，忽略大小写）→ Range（`数字 [-–] 数字`）→ Enum（含逗号）→ Text。
 //! - 无效 JSON：源 JsonDocument.Parse/JsonSerializer.Deserialize 抛异常 → panic!；
-//!   文件 IO 错误 → panic!（同 servers_dat.rs P50 / saves.rs P48 约定）；JSON 字面 `null`
-//!   源回退空字典/空列表（`?? new ...`）→ 反序列化为 Option + unwrap_or_default。
+//!   options.txt 读取失败（IO/非 UTF-8）→ `Err(Error::Params)`（不 panic、不降级为空配置）；
+//!   JSON 字面 `null` 源回退空字典/空列表（`?? new ...`）→ 反序列化为 Option + unwrap_or_default。
 //!
 //! ⚠️ 差异/UNMAPPED 详见翻译日志（b12-logs/p54-options.md）：
 //! - Rust `str::lines()` 不识别裸 `\r` 分隔行（.NET ReadAllLines 识别）；实际 options.txt
@@ -141,19 +142,12 @@ impl OptionsProvider {
         self.options.iter().find(|option| option.name == name)
     }
 
-    /// 生成选项定义（源：ToDefinition(MinecraftOption) 重载——加载当前配置，
-    /// 委托 2 参重载 → en-US 语言）
-    fn to_definition(&self, option: &MinecraftOption) -> OptionDefinition {
-        let config = self.load();
-        self.to_definition_with_config(option, &config.values)
-    }
-
-    /// 生成选项定义（源：ToDefinition(MinecraftOption, IReadOnlyDictionary) 重载，
-    /// 使用调用方提供的配置快照 + en-US 语言）
-    fn to_definition_with_config(
+    /// 生成选项定义（源：ToDefinition(MinecraftOption, IReadOnlyDictionary) 重载）：
+    /// 使用调用方已加载的配置快照（每次公开调用只读一次文件）+ en-US 语言
+    fn to_definition(
         &self,
         option: &MinecraftOption,
-        config: &HashMap<String, String>,
+        config: &[(String, String)],
     ) -> OptionDefinition {
         self.to_definition_lang(option, config, FALLBACK_LANGUAGE)
     }
@@ -163,13 +157,14 @@ impl OptionsProvider {
     fn to_definition_lang(
         &self,
         option: &MinecraftOption,
-        config: &HashMap<String, String>,
+        config: &[(String, String)],
         language: &str,
     ) -> OptionDefinition {
         // C#: config.TryGetValue(option.Name, out var value) ? value : option.DefaultValue
         let current_value = config
-            .get(&option.name)
-            .cloned()
+            .iter()
+            .find(|(key, _)| key == &option.name)
+            .map(|(_, value)| value.clone())
             .unwrap_or_else(|| option.default_value.clone());
 
         // 当前值是 JSON 数组（resourcePacks/datapacks 等）→ List，覆盖定义推断
@@ -236,19 +231,24 @@ impl OptionsProvider {
     /// 内部有序加载（源：Load 的字典构建部分；Rust 以 Vec 保持插入序以支持
     /// SetOption→Save 写回顺序保真，upsert 语义同 .NET Dictionary）：
     /// - 文件不存在 → 空快照（源 File.Exists 失败分支）；
+    /// - 读取失败/非 UTF-8 → `Err(Error::Params)`（不 panic、不降级为空配置）；
     /// - 逐行：空行/纯空白行跳过（IsNullOrWhiteSpace）、`#` 开头注释行跳过；
     /// - 分隔符：取行内**最早出现**的 `:` 或 `=`（值里可能含 `=`，先判 `=` 会截断
     ///   `resourcePacks:["a=b.zip"]`）；键取分隔符前、值取分隔符后，两侧 Trim；
     ///   无分隔符的行跳过；重复键原位替换、新键追加（源 `dict[key] = value`）。
-    fn load_internal(&self) -> Vec<(String, String)> {
+    fn load_internal(&self) -> Result<Vec<(String, String)>, Error> {
         let mut dict: Vec<(String, String)> = Vec::new();
         let option_file_path = self.get_option_file_path();
-        if !option_file_path.is_file() {
-            return dict;
-        }
-
-        let content = fs::read_to_string(&option_file_path)
-            .unwrap_or_else(|e| panic!("读取 options.txt 失败（{option_file_path:?}）: {e}"));
+        let content = match fs::read_to_string(&option_file_path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(dict),
+            Err(e) => {
+                return Err(Error::Params {
+                    message: format!("读取 options.txt 失败（{option_file_path:?}）: {e}"),
+                    source: Some(Box::new(e)),
+                });
+            }
+        };
         // 源 ReadAllLines（UTF-8 默认编码）自动剥离 BOM
         let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
 
@@ -266,7 +266,7 @@ impl OptionsProvider {
                 );
             }
         }
-        dict
+        Ok(dict)
     }
 
     /// 写回 options.txt（源：Save(Dictionary)）：
@@ -297,17 +297,21 @@ fn upsert(dict: &mut Vec<(String, String)>, key: String, value: String) {
 }
 
 /// 离线版本号比较（语义同后端 `services/options.rs`）：introduced 为空 → 可用；
-/// 任一侧解析失败 → 可用；否则逐段比较（缺段补 0），当前版本 >= 引入版本 → 可用。
+/// 任一侧解析失败 → 可用；否则补齐到同长度（尾部补 0）后逐段比较，
+/// 当前版本 >= 引入版本 → 可用（`1.13 == 1.13.0`）。
 fn is_available_in_version(introduced: &str, game_version: &str) -> bool {
     if introduced.trim().is_empty() {
         return true;
     }
-    let Some(introduced) = parse_version(introduced) else {
+    let Some(mut introduced) = parse_version(introduced) else {
         return true;
     };
-    let Some(current) = parse_version(game_version) else {
+    let Some(mut current) = parse_version(game_version) else {
         return true;
     };
+    let len = introduced.len().max(current.len());
+    introduced.resize(len, 0);
+    current.resize(len, 0);
     current >= introduced
 }
 
@@ -348,15 +352,18 @@ fn looks_like_range(value: &str) -> bool {
 
 impl OptionsProviderApi for OptionsProvider {
     /// 加载选项快照（源：Load）：options.txt 不存在 → 空快照；
-    /// 行格式见 load_internal（`#` 注释/空行跳过、`=`/`:` 分隔、Trim）。
+    /// 读取失败 → `Err(Error::Params)`；行格式见 load_internal
+    /// （`#` 注释/空行跳过、`=`/`:` 分隔、Trim）。
     /// 契约返回 GameOptionsSnapshot（HashMap 视图；内部有序 Vec 仅供写回顺序保真）
-    fn load(&self) -> GameOptionsSnapshot {
-        GameOptionsSnapshot::new(self.load_internal().into_iter().collect())
+    fn load(&self) -> Result<GameOptionsSnapshot, Error> {
+        Ok(GameOptionsSnapshot::new(
+            self.load_internal()?.into_iter().collect(),
+        ))
     }
 
     /// 设置选项值（源：SetOption(string name, string value)）：
     /// 选项不存在或当前版本不可用 → `Error::Params`（源 InvalidOperationException，
-    /// 消息文本逐字保留）；写盘失败 → `Error::Params`。
+    /// 消息文本逐字保留）；读取/写盘失败 → `Error::Params`。
     /// 写入顺序：加载现有配置（有序）→ upsert 新值 → 整体写回
     fn set_option(&self, name: &str, value: &str) -> Result<(), Error> {
         if !self.is_option_available_in_version(name) {
@@ -369,7 +376,7 @@ impl OptionsProviderApi for OptionsProvider {
             });
         }
 
-        let mut config = self.load_internal();
+        let mut config = self.load_internal()?;
         upsert(&mut config, name.to_string(), value.to_string());
         let option_file_path = self.get_option_file_path();
         self.save_internal(&config).map_err(|e| Error::Params {
@@ -383,42 +390,51 @@ impl OptionsProviderApi for OptionsProvider {
         self.set_option(&option.option_name, &option.option_value)
     }
 
-    /// 获取指定选项的当前值（源：GetCurrentValue）：不存在 → 空串（源 string.Empty）
-    fn get_current_value(&self, name: &str) -> String {
-        self.load_internal()
+    /// 获取指定选项的当前值（源：GetCurrentValue）：不存在 → 空串（源 string.Empty）；
+    /// 读取失败 → `Err(Error::Params)`
+    fn get_current_value(&self, name: &str) -> Result<String, Error> {
+        Ok(self
+            .load_internal()?
             .into_iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value)
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// 获取指定选项的值（源：GetOption；与 GetCurrentValue 均返回 string，语义依源实现）
-    fn get_option(&self, option_name: &str) -> String {
+    fn get_option(&self, option_name: &str) -> Result<String, Error> {
         self.get_current_value(option_name)
     }
 
-    /// 获取全部选项定义（源：GetDefinitions；逐选项加载配置 + en-US 语言）
-    fn get_definitions(&self) -> Vec<OptionDefinition> {
-        self.options
+    /// 获取全部选项定义（源：GetDefinitions；单次加载配置 + en-US 语言）
+    fn get_definitions(&self) -> Result<Vec<OptionDefinition>, Error> {
+        let config = self.load_internal()?;
+        Ok(self
+            .options
             .iter()
-            .map(|option| self.to_definition(option))
-            .collect()
+            .map(|option| self.to_definition(option, &config))
+            .collect())
     }
 
-    /// 按名称获取选项定义（源：GetDefinition，`OptionDefinition?` → Option）
-    fn get_definition(&self, name: &str) -> Option<OptionDefinition> {
-        self.find_option(name)
-            .map(|option| self.to_definition(option))
+    /// 按名称获取选项定义（源：GetDefinition，`OptionDefinition?` → Option）；
+    /// 单次加载配置，只构造目标定义
+    fn get_definition(&self, name: &str) -> Result<Option<OptionDefinition>, Error> {
+        let Some(option) = self.find_option(name) else {
+            return Ok(None);
+        };
+        let config = self.load_internal()?;
+        Ok(Some(self.to_definition(option, &config)))
     }
 
     /// 获取指定语言的选项展示条目（源：GetOptionViewItems(string language)）：
     /// 单次加载配置，逐选项生成 OptionDefinition 后按字段拷贝为 OptionViewItem
-    fn get_option_view_items(&self, language: &str) -> Vec<OptionViewItem> {
-        let config = self.load();
-        self.options
+    fn get_option_view_items(&self, language: &str) -> Result<Vec<OptionViewItem>, Error> {
+        let config = self.load_internal()?;
+        Ok(self
+            .options
             .iter()
             .map(|option| {
-                let definition = self.to_definition_lang(option, &config.values, language);
+                let definition = self.to_definition_lang(option, &config, language);
                 OptionViewItem {
                     name: definition.name,
                     default_value: definition.default_value,
@@ -430,7 +446,7 @@ impl OptionsProviderApi for OptionsProvider {
                     value_kind: definition.value_kind,
                 }
             })
-            .collect()
+            .collect())
     }
 
     /// 获取 Minecraft 原生选项列表（源：GetOptions）：仅返回当前版本可用的选项定义
@@ -443,25 +459,27 @@ impl OptionsProviderApi for OptionsProvider {
     }
 
     /// 获取当前选项列表（源：GetCurrentOptions）
-    fn get_current_options(&self) -> Vec<GameOption> {
-        self.load_internal()
+    fn get_current_options(&self) -> Result<Vec<GameOption>, Error> {
+        Ok(self
+            .load_internal()?
             .into_iter()
             .map(|(option_name, option_value)| GameOption {
                 option_name,
                 option_value,
             })
-            .collect()
+            .collect())
     }
 
     /// 获取全部选项列表（源：GetAllOptions）
-    fn get_all_options(&self) -> Vec<GameOption> {
-        self.load_internal()
+    fn get_all_options(&self) -> Result<Vec<GameOption>, Error> {
+        Ok(self
+            .load_internal()?
             .into_iter()
             .map(|(option_name, option_value)| GameOption {
                 option_name,
                 option_value,
             })
-            .collect()
+            .collect())
     }
 
     /// 获取选项描述（源：GetDescription(string name)）：en-US 回退语言
@@ -501,6 +519,7 @@ mod tests {
     const OPTIONS_JSON: &str = r#"[
         {"name":"resourcePacks","defaultValue":"[]","validValues":"","introducedVersion":"","introducedVersionRaw":"","category":""},
         {"name":"fov","defaultValue":"70","validValues":"30-110","introducedVersion":"1.13","introducedVersionRaw":"1.13","category":""},
+        {"name":"fov_new","defaultValue":"70","validValues":"30-110","introducedVersion":"1.13.0","introducedVersionRaw":"1.13.0","category":""},
         {"name":"toggle","defaultValue":"off","validValues":"true,false","introducedVersion":"","introducedVersionRaw":"","category":""}
     ]"#;
     const DESCRIPTIONS_JSON: &str = r#"{"en-US":{"fov":"Field of View"}}"#;
@@ -545,18 +564,24 @@ mod tests {
         assert!(!root.join("versions").join("1.20.1").exists());
 
         assert_eq!(
-            options.get_definition("resourcePacks").unwrap().value_kind,
+            options
+                .get_definition("resourcePacks")
+                .unwrap()
+                .unwrap()
+                .value_kind,
             "List"
         );
         assert!(
             options
                 .get_definition("fov")
                 .unwrap()
+                .unwrap()
                 .is_available_in_current_version
         );
         assert!(
             !provider(&root, version_dir, "1.8")
                 .get_definition("fov")
+                .unwrap()
                 .unwrap()
                 .is_available_in_current_version
         );
@@ -576,16 +601,21 @@ mod tests {
             "{message}"
         );
 
-        // options.txt 是目录 → File::create 失败
-        fs::create_dir_all(
-            root.join("versions")
-                .join("missing-dir")
-                .join("options.txt"),
-        )
-        .unwrap();
+        // 只读文件 → 读取成功但 File::create 失败
+        let instance_root = root.join("versions").join("missing-dir");
+        fs::create_dir_all(&instance_root).unwrap();
+        let option_path = instance_root.join("options.txt");
+        fs::write(&option_path, "toggle:off\n").unwrap();
+        let mut permissions = fs::metadata(&option_path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&option_path, permissions).unwrap();
+
         let message = options.set_option("toggle", "on").unwrap_err().to_string();
         assert!(message.contains("写入 options.txt 失败"), "{message}");
 
+        let mut permissions = fs::metadata(&option_path).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&option_path, permissions).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -602,15 +632,21 @@ mod tests {
         .unwrap();
 
         let options = provider(&root, version_dir, "1.20.1");
-        assert_eq!(options.get_current_value("resourcePacks"), "[\"a=b.zip\"]");
-        assert_eq!(options.get_current_value("fov"), "0.5");
+        assert_eq!(
+            options.get_current_value("resourcePacks").unwrap(),
+            "[\"a=b.zip\"]"
+        );
+        assert_eq!(options.get_current_value("fov").unwrap(), "0.5");
 
         options.set_option("fov", "0.75").unwrap();
 
         let written = fs::read_to_string(instance_root.join("options.txt")).unwrap();
         assert!(written.contains("resourcePacks:[\"a=b.zip\"]"), "{written}");
         assert!(written.contains("fov:0.75"), "{written}");
-        assert_eq!(options.get_current_value("resourcePacks"), "[\"a=b.zip\"]");
+        assert_eq!(
+            options.get_current_value("resourcePacks").unwrap(),
+            "[\"a=b.zip\"]"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -628,7 +664,7 @@ mod tests {
         .unwrap();
 
         let options = provider(&root, version_dir, "1.20.1");
-        let current = options.get_current_options();
+        let current = options.get_current_options().unwrap();
         assert_eq!(current.len(), 1, "{current:?}");
         assert_eq!(current[0].option_name, "toggle");
         assert_eq!(current[0].option_value, "on");
@@ -648,6 +684,52 @@ mod tests {
             fs::read_to_string(root.join("versions").join(version_dir).join("options.txt"))
                 .unwrap();
         assert_eq!(written, "toggle:on\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_options_txt_returns_error_instead_of_panicking() {
+        let root = temp_root("unreadable");
+        let version_dir = "1.20.1-Forge-47.1.0";
+        let instance_root = root.join("versions").join(version_dir);
+        fs::create_dir_all(&instance_root).unwrap();
+        // 非 UTF-8 字节 → read_to_string 失败
+        fs::write(instance_root.join("options.txt"), [0xFF, 0xFE, 0x00]).unwrap();
+
+        let options = provider(&root, version_dir, "1.20.1");
+        let message = options.get_current_value("fov").unwrap_err().to_string();
+        assert!(message.contains("读取 options.txt 失败"), "{message}");
+        assert!(
+            options.get_option_view_items("en-US").is_err(),
+            "读取失败必须返回 Err"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn version_comparison_pads_missing_segments_with_zero() {
+        assert!(is_available_in_version("1.13.0", "1.13"));
+        assert!(is_available_in_version("1.13", "1.13.0"));
+        assert!(!is_available_in_version("1.13.0", "1.12.2"));
+
+        let root = temp_root("version-pad");
+        let options = provider(&root, "1.13-Forge-1", "1.13");
+        assert!(
+            options
+                .get_definition("fov_new")
+                .unwrap()
+                .unwrap()
+                .is_available_in_current_version
+        );
+        assert!(
+            !provider(&root, "1.12.2-Forge-1", "1.12.2")
+                .get_definition("fov_new")
+                .unwrap()
+                .unwrap()
+                .is_available_in_current_version
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
