@@ -382,7 +382,7 @@ mod tests {
         ];
 
         let miss = locator
-            .get_miss_files_from_json_with_extra(json, &extra)
+            .get_miss_files_from_json_with_extra(json, &extra, &[])
             .await
             .unwrap();
         assert!(
@@ -419,10 +419,37 @@ mod tests {
         ];
 
         let miss = locator
-            .get_miss_files_from_json_with_extra(json, &extra)
+            .get_miss_files_from_json_with_extra(json, &extra, &[])
             .await
             .unwrap();
         assert_eq!(miss.len(), 1, "只应报官方 3.3.1: {miss:?}");
+        assert!(Path::new(&miss[0].path).ends_with(maven_to_path("org.lwjgl:lwjgl:3.3.1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 被排除的坐标（含同坐标的其它版本 / classifier）不再进入缺失检查，也就不会被下载。
+    #[tokio::test]
+    async fn removed_libraries_are_not_checked() {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-miss-remove-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let game_root = dir.to_string_lossy().into_owned();
+        let locator = DefaultVersionLocator::new(game_root.clone(), DownloadMirror::Official);
+
+        let json = r#"{"id":"1.20.1","type":"release","mainClass":"net.minecraft.client.main.Main",
+            "releaseTime":"2023-06-12T00:00:00+00:00","time":"2023-06-12T00:00:00+00:00",
+            "libraries":[
+            {"name":"org.lwjgl:lwjgl-util:3.3.1","downloads":{"artifact":{"path":"org/lwjgl/lwjgl-util/3.3.1/lwjgl-util-3.3.1.jar","url":"https://example.invalid/util.jar","sha1":"","size":1}}},
+            {"name":"org.lwjgl:lwjgl:3.3.1","downloads":{"artifact":{"path":"org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1.jar","url":"https://example.invalid/lwjgl.jar","sha1":"","size":1}}}
+        ]}"#;
+
+        let miss = locator
+            .get_miss_files_from_json_with_extra(json, &[], &["org.lwjgl:lwjgl-util".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(miss.len(), 1, "只应报未被排除的 lwjgl: {miss:?}");
         assert!(Path::new(&miss[0].path).ends_with(maven_to_path("org.lwjgl:lwjgl:3.3.1")));
         let _ = std::fs::remove_dir_all(&dir);
     }

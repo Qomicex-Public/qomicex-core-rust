@@ -162,6 +162,19 @@ pub fn merge_libraries(lib_list: &mut Vec<Library>, extra: &[Library]) {
     }
 }
 
+/// 移除启动器指定要排除的库（非源函数，`LaunchOptions.remove_libraries`）。
+/// 坐标按 `group:artifact` 匹配：精确名或该坐标下的任意版本 / classifier 都移除。
+pub fn remove_libraries(lib_list: &mut Vec<Library>, remove: &[String]) {
+    if remove.is_empty() {
+        return;
+    }
+    lib_list.retain(|lib| {
+        !remove
+            .iter()
+            .any(|coord| lib.name == *coord || lib.name.starts_with(&format!("{coord}:")))
+    });
+}
+
 /// 移除 -all 聚合库与其独立拆分库之间的版本冲突（对应 LibHelper.RemoveConflictingLibraries）
 /// 规则：对 artifactId 以 "-all" 结尾的库，若存在同 groupId 的对应独立库（baseCoord: 前缀），
 /// 且独立库版本更高，则移除聚合库。C# 经 Trace.WriteLine 输出日志，Rust 使用 eprintln!。

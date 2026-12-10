@@ -138,13 +138,15 @@ pub trait VersionLocator: Send + Sync {
         json_data: &str,
     ) -> Result<Vec<MissFileInfo>, Error>;
 
-    /// 获取启动器注入的额外库（`LaunchOptions.extra_libraries`）后的缺失文件列表。
-    /// 非源方法：先把额外库按 name 合并进版本库列表（同名覆盖），再做与
+    /// 获取合并额外库（`LaunchOptions.extra_libraries`）、排除指定库
+    /// （`LaunchOptions.remove_libraries`）后的缺失文件列表。
+    /// 非源方法：先按 name 合并额外库（同名覆盖）、整条移除被排除的坐标，再做与
     /// `get_miss_files` 相同的完整性检查，避免同名覆盖被官方 SHA1 判定为"缺文件"而回下官方包。
     async fn get_miss_files_from_json_with_extra(
         &self,
         json_data: &str,
         extra: &[Library],
+        remove: &[String],
     ) -> Result<Vec<MissFileInfo>, Error>;
 
     /// 获取缺失主 Jar 文件（对应 GetMissMainJarAsync(CompleteVersionMetadata meta) 重载；

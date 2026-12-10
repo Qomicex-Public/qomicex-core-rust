@@ -62,6 +62,11 @@ pub struct LaunchOptions {
     /// name 完全相同则覆盖版本 JSON 的同名条目，否则追加；不参与 InheritsFrom 递归。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_libraries: Option<Vec<Library>>,
+    /// 要排除的库坐标（`group:artifact`）：精确名或该坐标下的任意版本 / classifier
+    /// 都会从 classpath、natives 解压与缺失检查中移除。用于顶掉与自定义实现冲突的
+    /// 官方库（如 lwjglx 与 lwjgl-util 冲突）。不参与 InheritsFrom 递归。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_libraries: Option<Vec<String>>,
     /// 额外游戏参数（如 `--width` / `--height` / `--fullscreen`），追加在版本 JSON
     /// 生成的游戏参数之后；不参与 includesFrom 递归，避免每条继承链重复追加。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,6 +87,7 @@ impl Default for LaunchOptions {
             auth_options: None,
             game_root: None,
             extra_libraries: None,
+            remove_libraries: None,
             extra_game_args: None,
             on_stage: None,
         }
@@ -99,6 +105,7 @@ impl std::fmt::Debug for LaunchOptions {
             .field("auth_options", &self.auth_options)
             .field("game_root", &self.game_root)
             .field("extra_libraries", &self.extra_libraries)
+            .field("remove_libraries", &self.remove_libraries)
             .field("extra_game_args", &self.extra_game_args)
             .finish_non_exhaustive()
     }
@@ -114,6 +121,7 @@ impl PartialEq for LaunchOptions {
             && self.auth_options == other.auth_options
             && self.game_root == other.game_root
             && self.extra_libraries == other.extra_libraries
+            && self.remove_libraries == other.remove_libraries
             && self.extra_game_args == other.extra_game_args
     }
 }
