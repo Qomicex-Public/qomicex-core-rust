@@ -26,4 +26,8 @@ pub trait LaunchExecutor: Send + Sync {
 
     /// 按进程 ID 结束进程，返回是否成功结束（源：`KillAsync`）。
     async fn kill(&self, process_id: i32) -> Result<bool, Error>;
+
+    /// 同步结束整个进程树，返回是否成功结束。
+    /// 供无法 async 的调用方（进程状态清理、超时兜底）使用；与 [`LaunchExecutor::kill`] 同一实现。
+    fn kill_blocking(&self, process_id: i32) -> bool;
 }

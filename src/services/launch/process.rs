@@ -155,65 +155,72 @@ impl crate::api::launch::LaunchExecutor for LaunchExecutor {
     /// （`ps -eo pid=,ppid=` 解析，从叶子到根 `kill -9`）→ 最后杀主进程。
     /// 进程树 kill 用子进程递归实现（Android toybox 的 ps 支持 -eo 输出格式）。
     async fn kill(&self, process_id: i32) -> Result<bool, Error> {
-        let pid = process_id.to_string();
-        let succeeded = if cfg!(windows) {
-            tokio::process::Command::new("taskkill")
-                .args(["/PID", pid.as_str(), "/T", "/F"])
+        // 子进程命令是阻塞调用，移出 async worker，避免拖慢同线程的其他任务
+        Ok(tokio::task::spawn_blocking(move || kill_tree(process_id))
+            .await
+            .unwrap_or(false))
+    }
+
+    fn kill_blocking(&self, process_id: i32) -> bool {
+        kill_tree(process_id)
+    }
+}
+
+/// 同步结束整个进程树，返回是否成功结束（与 [`crate::api::launch::LaunchExecutor::kill`]
+/// 同一实现）。进程不存在 → false（源 Process.GetProcessById 抛 ArgumentException）。
+fn kill_tree(process_id: i32) -> bool {
+    let pid = process_id.to_string();
+    if cfg!(windows) {
+        std::process::Command::new("taskkill")
+            .args(["/PID", pid.as_str(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        // 先探测进程是否存在（源 Process.GetProcessById 不存在时抛 ArgumentException → false）
+        let probe = std::process::Command::new("kill")
+            .args(["-0", pid.as_str()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !probe {
+            return false;
+        }
+        // 收集进程树（pid -> ppid），从叶子到根依次 kill -9
+        let descendants = collect_descendants(process_id);
+        let mut all_killed = true;
+        for child in &descendants {
+            let ok = std::process::Command::new("kill")
+                .args(["-9", &child.to_string()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
-                .await
-                .map(|s| s.success())
-                .unwrap_or(false)
-        } else {
-            // 先探测进程是否存在（源 Process.GetProcessById 不存在时抛 ArgumentException → false）
-            let probe = tokio::process::Command::new("kill")
-                .args(["-0", pid.as_str()])
-                .status()
-                .await
                 .map(|s| s.success())
                 .unwrap_or(false);
-            if !probe {
-                return Ok(false);
-            }
-            // 收集进程树（pid -> ppid），从叶子到根依次 kill -9
-            let descendants = collect_descendants(process_id).await;
-            let mut all_killed = true;
-            for child in &descendants {
-                let ok = tokio::process::Command::new("kill")
-                    .args(["-9", &child.to_string()])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .await
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                all_killed &= ok;
-            }
-            let main_killed = tokio::process::Command::new("kill")
-                .args(["-9", pid.as_str()])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await
-                .map(|s| s.success())
-                .unwrap_or(false);
-            all_killed && main_killed
-        };
-        Ok(succeeded)
+            all_killed &= ok;
+        }
+        let main_killed = std::process::Command::new("kill")
+            .args(["-9", pid.as_str()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        all_killed && main_killed
     }
 }
 
 /// Unix 进程树收集：`ps -eo pid=,ppid=` 解析全部进程，BFS 收集目标进程的
 /// 全部后代（含孙进程），返回从最深叶子到直接子进程的逆序列表。
 /// 解析失败（ps 不可用/输出异常）返回空列表（仅杀主进程，保守降级）。
-async fn collect_descendants(root_pid: i32) -> Vec<i32> {
-    let out = tokio::process::Command::new("ps")
+fn collect_descendants(root_pid: i32) -> Vec<i32> {
+    let out = std::process::Command::new("ps")
         .args(["-eo", "pid=,ppid="])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .output()
-        .await
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -671,69 +678,6 @@ where
     }
 }
 
-/// 将 .NET 命令行参数字符串切分为参数数组。
-/// 源 `ProcessStartInfo.Arguments` 为整串，由 CRT（Windows）/.NET（Unix）按
-/// "空白分隔 + 双引号分组（引号不保留）"规则解析；Rust Command 接收参数数组。
-/// 该字符串由 NormalizeArg 产出（含空格值加双引号），本切分覆盖其合法形态。
-/// ⚠️ 偏差：CommandLineToArgvW 的 `\"` 转义、`""` 空参数（被丢弃）未复刻（见日志 p34）。
-/// 命令行切分（对应 Windows CommandLineToArgvW 规则；源为
-/// `ProcessStartInfo.Arguments` 整串 + CommandLineToArgvW）：
-/// - 双引号切换引号状态；引号内空白不切分
-/// - 反斜杠转义：`\` + `"` 时偶数个 `\` → 半数 `\` + 引号开关；奇数个 `\` → 半数 `\` + 字面 `"`
-/// - `""` 空参数保留为空字符串项（any_content 标记）
-/// pub：launch 与 install（installer.rs::run_install_process 修复 windows java 处理器
-/// 整串单参问题）共用同一套切词，避免两处规则漂移；后端 `jvm_args` 也复用它。
-pub fn split_command_line(line: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut any_content = false;
-    let mut chars = line.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                let mut count = 1;
-                while chars.peek() == Some(&'\\') {
-                    chars.next();
-                    count += 1;
-                }
-                if chars.peek() == Some(&'"') {
-                    current.push_str(&"\\".repeat(count / 2));
-                    if count % 2 == 1 {
-                        current.push('"');
-                    } else {
-                        chars.next();
-                        in_quotes = !in_quotes;
-                    }
-                    any_content = true;
-                } else {
-                    current.push_str(&"\\".repeat(count));
-                    any_content = true;
-                }
-            }
-            '"' => {
-                in_quotes = !in_quotes;
-                any_content = true;
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if any_content {
-                    args.push(std::mem::take(&mut current));
-                    any_content = false;
-                }
-            }
-            c => {
-                current.push(c);
-                any_content = true;
-            }
-        }
-    }
-    if any_content {
-        args.push(current);
-    }
-    args
-}
-
 /// 源 catch 块：写入 `logs/launch-errors.log`（尽力而为，失败静默）。
 /// 记录格式 `[{UTC:O}] [LaunchExecutor] {ex}\n\n`；时间戳为秒级 UTC（近似，见 unix_to_utc_string）。
 fn log_launch_error(err: &Error) {
@@ -860,50 +804,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_command_line_basic() {
-        assert_eq!(
-            split_command_line("-Xmx2G -jar game.jar"),
-            vec!["-Xmx2G", "-jar", "game.jar"]
-        );
-    }
-
-    #[test]
-    fn split_command_line_quoted_spaces() {
-        assert_eq!(
-            split_command_line(r#""C:\Program Files\Java\jdk-17\bin\java.exe" -jar x.jar"#),
-            vec![
-                r#"C:\Program Files\Java\jdk-17\bin\java.exe"#,
-                "-jar",
-                "x.jar"
-            ]
-        );
-    }
-
-    #[test]
-    fn split_command_line_backslash_quote_escape() {
-        // 奇数个反斜杠 + 引号 → 字面引号（不切换状态）
-        assert_eq!(split_command_line(r#"a\""#), vec![r#"a""#]);
-        // 偶数个反斜杠 + 引号 → 半数反斜杠 + 引号开关
-        assert_eq!(split_command_line(r#"a\\"b c""#), vec!["a\\b c"]);
-    }
-
-    #[test]
-    fn split_command_line_empty_args() {
-        assert_eq!(split_command_line(r#""""#), vec![""]);
-        assert_eq!(split_command_line(r#"a "" b"#), vec!["a", "", "b"]);
-    }
-
-    #[test]
-    fn split_command_line_whitespace_and_tabs() {
-        assert!(split_command_line("").is_empty());
-        assert!(split_command_line("   \t  ").is_empty());
-        assert_eq!(split_command_line("a\tb  c"), vec!["a", "b", "c"]);
-        assert_eq!(split_command_line("\"a b\"\tc"), vec!["a b", "c"]);
-        // 引号内的 tab 不切分
-        assert_eq!(split_command_line("\"a\tb\" c"), vec!["a\tb", "c"]);
-    }
-
-    #[test]
     fn utc_timestamp_has_millis() {
         let s = unix_to_utc_string(std::time::SystemTime::now());
         // yyyy-MM-ddTHH:mm:ss.SSSZ 形态
@@ -968,6 +868,15 @@ mod tests {
             .expect("bus closed");
         assert_eq!(ev.pid, 4321);
         assert_eq!(ev.code, 3);
+    }
+
+    /// kill_blocking 对不存在的进程返回 false（Windows taskkill 非零退出码；
+    /// Unix kill -0 探测失败）。
+    #[test]
+    fn kill_blocking_reports_missing_process() {
+        use crate::api::launch::LaunchExecutor as _;
+        let executor = LaunchExecutor::new("Qomicex".to_string(), String::new());
+        assert!(!executor.kill_blocking(i32::MAX));
     }
 
     /// 额外库参与 natives 解压：只取 natives 角色（同名覆盖），普通库不进 natives 列表；

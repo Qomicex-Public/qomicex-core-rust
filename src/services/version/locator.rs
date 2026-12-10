@@ -380,6 +380,18 @@ impl VersionLocator for DefaultVersionLocator {
             .collect()
     }
 
+    /// 判定加载器（委托共享 loader_detect 实现）
+    fn detect_loaders(
+        &self,
+        library_names: &[String],
+        main_class: &str,
+        id: &str,
+        inherits_from: Option<&str>,
+        game_arguments: &[String],
+    ) -> Vec<ModloaderInfo> {
+        loader_detect::detect_loaders(library_names, main_class, id, inherits_from, game_arguments)
+    }
+
     /// 获取本地版本元数据（源：GetVersionMetadata；C# `CompleteVersionMetadata?` → Option；
     /// 空 id → None；缓存未命中读 `{versionsRoot}/{id}/{id}.json`，成功写回缓存）
     fn get_version_metadata(&self, version_id: &str) -> Option<CompleteVersionMetadata> {

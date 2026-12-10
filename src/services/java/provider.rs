@@ -13,6 +13,7 @@
 //! （单一 impl 避免 E0119，见 B6 locator 先例）。
 
 use async_trait::async_trait;
+use std::path::Path;
 
 use crate::api::java::JavaProvider;
 use crate::error::Error;
@@ -65,6 +66,11 @@ impl JavaProvider for JavaProviderService {
     /// 校验 Java 与版本元数据是否匹配（源：Check）
     fn check(&self, java: &JavaResult, metadata: &CompleteVersionMetadata) -> bool {
         self.recommender.check(java, metadata)
+    }
+
+    /// 从 java 可执行文件路径读大版本（源：GetJavaMajorVersion）
+    fn java_major_from_path(&self, java_path: &Path) -> Option<i32> {
+        crate::services::java::scanner::java_major_from_path(java_path)
     }
 
     /// 获取 Java 包下载列表（源：GetPackages）

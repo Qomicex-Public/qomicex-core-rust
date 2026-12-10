@@ -87,6 +87,19 @@ pub trait VersionLocator: Send + Sync {
     /// 获取全部本地版本（对应 GetAllVersions，同步方法）
     fn get_all_versions(&self) -> Vec<LocalVersionInfo>;
 
+    /// 判定 Mod 加载器（含版本号）。
+    ///
+    /// `id` / `inherits_from` / `main_class` 由调用方兜底（版本 JSON 可能缺这些字段，
+    /// 目录名与 `inheritsFrom` 链更能代表实际版本）。
+    fn detect_loaders(
+        &self,
+        library_names: &[String],
+        main_class: &str,
+        id: &str,
+        inherits_from: Option<&str>,
+        game_arguments: &[String],
+    ) -> Vec<crate::models::local::ModloaderInfo>;
+
     /// 获取本地版本元数据（对应 GetVersionMetadata(string versionId)，同步方法；
     /// C# 返回 `CompleteVersionMetadata?` → `Option<CompleteVersionMetadata>`）
     fn get_version_metadata(&self, version_id: &str) -> Option<CompleteVersionMetadata>;

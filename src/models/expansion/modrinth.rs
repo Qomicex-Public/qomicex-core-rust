@@ -58,6 +58,23 @@ pub struct ModrinthTag {
     /// 标签描述
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// 标签 slug（v3 tag 响应携带；v2 响应缺失）
+    #[serde(default, rename = "slug", skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// 所属项目类型（v3 tag 响应携带；v2 响应缺失）
+    #[serde(
+        default,
+        rename = "project_type",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_type: Option<String>,
+    /// 支持的项目类型（v2 tag 响应携带；其它响应缺失时为空）
+    #[serde(
+        rename = "supported_project_types",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub supported_project_types: Vec<String>,
 }
 
 /// Modrinth 版本信息（源：ModrinthVersionInfo）
