@@ -17,7 +17,9 @@
 //!   源实现依赖 Services/Expansion 具体类（B13 批次）→ 本批不实现
 //!   （CreateModrinthSource 等 3 个工厂方法待扩展平台实现批次补充）
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::api::auth::AuthProvider;
 use crate::api::download::DownloadSourceManager;
@@ -64,6 +66,10 @@ pub struct GameCore {
     http: reqwest::Client,
     /// 游戏根目录（源：GameRoot 属性，string）
     game_root: String,
+    /// Modrinth 标签接口磁盘缓存目录（源无对应；`None` = 不缓存）
+    cache_dir: Option<PathBuf>,
+    /// 缓存有效期（源：CoreOptions.CacheExpiry）
+    cache_expiry: Duration,
 }
 
 impl GameCore {
@@ -89,6 +95,8 @@ impl GameCore {
         download_manager: Arc<dyn DownloadSourceManager + Send + Sync>,
         local_resource_provider: Arc<dyn LocalResourcesFactory + Send + Sync>,
         http: reqwest::Client,
+        cache_dir: Option<PathBuf>,
+        cache_expiry: Duration,
     ) -> Self {
         Self {
             version,
@@ -104,6 +112,8 @@ impl GameCore {
             local_resource_provider,
             http,
             game_root,
+            cache_dir,
+            cache_expiry,
         }
     }
 
@@ -200,7 +210,8 @@ impl GameCore {
         &self,
     ) -> Box<dyn crate::api::expansion::ModrinthSource + Send + Sync> {
         Box::new(
-            crate::services::expansion::modrinth::query::ModrinthBase::new(self.http.clone(), None),
+            crate::services::expansion::modrinth::query::ModrinthBase::new(self.http.clone(), None)
+                .with_cache(self.cache_dir.clone(), self.cache_expiry),
         )
     }
 

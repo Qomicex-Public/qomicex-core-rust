@@ -13,7 +13,7 @@
 //! - GET  `{base}v2/project/{id}/version`
 //! - GET  `{base}v2/version/{id}`
 //! - POST `{base}v2/version_files`（body：`{"hashes":[...],"algorithm":"sha1"}`，源 VersionFilesRequest）
-//! - GET  `{base}v2/tag/category` / `{base}v2/tag/loader` / `{base}v2/tag/project_type`
+//! - GET  `{base}v3/tag/category` / `{base}v2/tag/loader` / `{base}v2/tag/project_type`
 //!
 //! 依赖类说明（源同目录 6 个派生类 Mods/DataPacks/Modpacks/ResourcePacks/Shaders/Worlds.cs）：
 //! **不移植为独立类型** —— 它们仅把 `SearchAsync` 的 `projectType` 固化为常量后转调基类，
@@ -38,6 +38,8 @@
 //!   非 API 契约）；Rust HashMap 无序 → into_values()。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -59,6 +61,10 @@ pub(crate) struct ModrinthBase {
     http: reqwest::Client,
     /// 基础 URL（源：`_baseUrl`，构造时 `(baseUrl ?? Default).TrimEnd('/') + "/"`）
     base_url: String,
+    /// 磁盘缓存目录（源无对应；`None` = 不缓存）
+    cache_dir: Option<PathBuf>,
+    /// 缓存有效期（源：`CoreOptions.CacheExpiry`）
+    cache_ttl: Duration,
 }
 
 impl ModrinthBase {
@@ -74,6 +80,72 @@ impl ModrinthBase {
         Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string() + "/",
+            cache_dir: None,
+            cache_ttl: Duration::ZERO,
+        }
+    }
+
+    /// 配置磁盘缓存（源无对应；`cache_dir` 为 `None` 时行为不变）。
+    pub(crate) fn with_cache(mut self, cache_dir: Option<PathBuf>, cache_ttl: Duration) -> Self {
+        self.cache_dir = cache_dir;
+        self.cache_ttl = cache_ttl;
+        self
+    }
+
+    /// 带磁盘缓存的 GET：`{cache_dir}/modrinth/{cache_key}.json` 未过期时直接读文件。
+    ///
+    /// 返回 `(响应文本, 是否来自缓存)`。写缓存失败只告警，不影响返回值；
+    /// 请求失败不写缓存。解析与「缓存损坏视为未命中」由调用方负责。
+    async fn cached_get(&self, cache_key: &str, url: &str) -> Result<(String, bool), Error> {
+        let Some(cache_dir) = &self.cache_dir else {
+            return Ok((self.get_data(url).await?, false));
+        };
+        let path = cache_dir.join("modrinth").join(format!("{cache_key}.json"));
+        if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified())
+            && modified.elapsed().is_ok_and(|age| age < self.cache_ttl)
+            && let Ok(body) = std::fs::read_to_string(&path)
+        {
+            return Ok((body, true));
+        }
+        Ok((self.fetch_and_cache(cache_key, url).await?, false))
+    }
+
+    /// 请求网络并原子写缓存：先写 `<key>.json.tmp` 再 `rename` 覆盖目标，
+    /// 避免进程中断留下截断 JSON。写失败只告警并清理临时文件。
+    async fn fetch_and_cache(&self, cache_key: &str, url: &str) -> Result<String, Error> {
+        let body = self.get_data(url).await?;
+        if let Some(cache_dir) = &self.cache_dir {
+            let dir = cache_dir.join("modrinth");
+            let path = dir.join(format!("{cache_key}.json"));
+            let mut tmp_name = path.clone().into_os_string();
+            tmp_name.push(".tmp");
+            let tmp_path = PathBuf::from(tmp_name);
+            let written = std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&tmp_path, &body))
+                .and_then(|()| std::fs::rename(&tmp_path, &path));
+            if let Err(e) = written {
+                eprintln!("Modrinth 缓存写入失败（{}）：{e}", path.display());
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+        Ok(body)
+    }
+
+    /// 取 JSON 并反序列化；解析缓存内容失败时视为未命中，回源重取并重写缓存，
+    /// 此时网络失败才返回网络错误。
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        cache_key: &str,
+        url: &str,
+    ) -> Result<T, Error> {
+        let (body, from_cache) = self.cached_get(cache_key, url).await?;
+        match serde_json::from_str(&body) {
+            Ok(value) => Ok(value),
+            Err(_) if from_cache => {
+                let body = self.fetch_and_cache(cache_key, url).await?;
+                serde_json::from_str(&body).map_err(json_err)
+            }
+            Err(e) => Err(json_err(e)),
         }
     }
 
@@ -154,7 +226,13 @@ impl ModrinthBase {
     ///
     /// 空/空白 tagType → Error::Params（源 ArgumentException.ThrowIfNullOrEmpty）；
     /// 响应为标签对象列表，null → 空列表（源 `?? []`）。
-    async fn get_tags(&self, tag_type: &str) -> Result<Vec<ModrinthTag>, Error> {
+    /// `api_version` 指定端点版本（`v2` / `v3`），缓存 key 不带版本号，
+    /// 切换端点不使旧缓存失效。
+    async fn get_tags_at(
+        &self,
+        api_version: &str,
+        tag_type: &str,
+    ) -> Result<Vec<ModrinthTag>, Error> {
         if tag_type.is_empty() {
             return Err(Error::Params {
                 message: format!(
@@ -164,10 +242,12 @@ impl ModrinthBase {
             });
         }
 
-        let body = self
-            .get_data(&format!("{}v2/tag/{}", self.base_url, tag_type))
+        let list: Option<Vec<ModrinthTag>> = self
+            .get_json(
+                &format!("tags-{tag_type}"),
+                &format!("{}{api_version}/tag/{}", self.base_url, tag_type),
+            )
             .await?;
-        let list: Option<Vec<ModrinthTag>> = serde_json::from_str(&body).map_err(json_err)?;
         Ok(list.unwrap_or_default())
     }
 }
@@ -447,13 +527,16 @@ impl ModrinthSource for ModrinthBase {
     }
 
     /// 获取分类标签列表（源：`GetCategoriesAsync` → `GetTagsAsync("category")`）。
+    ///
+    /// 端点用 v3（主仓生产在用，字段比 v2 更全：带 `slug` / `project_type`）；
+    /// 缓存 key 仍为 `tags-category`。
     async fn get_categories(&self) -> Result<Vec<ModrinthTag>, Error> {
-        self.get_tags("category").await
+        self.get_tags_at("v3", "category").await
     }
 
     /// 获取加载器标签列表（源：`GetLoadersAsync` → `GetTagsAsync("loader")`）。
     async fn get_loaders(&self) -> Result<Vec<ModrinthTag>, Error> {
-        self.get_tags("loader").await
+        self.get_tags_at("v2", "loader").await
     }
 
     /// 获取项目类型标签列表（源：`GetProjectTypesAsync`）。
@@ -462,10 +545,12 @@ impl ModrinthSource for ModrinthBase {
     /// `ModrinthTag(name, icon: null, description: null)`（源
     /// `new ModrinthTag(t, null, null)`）；null → 空列表（源 `?? []`）。
     async fn get_project_types(&self) -> Result<Vec<ModrinthTag>, Error> {
-        let body = self
-            .get_data(&format!("{}v2/tag/project_type", self.base_url))
+        let string_tags: Option<Vec<String>> = self
+            .get_json(
+                "project-types",
+                &format!("{}v2/tag/project_type", self.base_url),
+            )
             .await?;
-        let string_tags: Option<Vec<String>> = serde_json::from_str(&body).map_err(json_err)?;
         Ok(string_tags
             .unwrap_or_default()
             .into_iter()
@@ -473,6 +558,9 @@ impl ModrinthSource for ModrinthBase {
                 name: t,
                 icon: None,
                 description: None,
+                slug: None,
+                project_type: None,
+                supported_project_types: Vec::new(),
             })
             .collect())
     }
@@ -590,5 +678,126 @@ fn json_err(e: serde_json::Error) -> Error {
         message: format!("JSON 解析失败: {e}"),
         status: None,
         source: Some(Box::new(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cache_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-modrinth-cache-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[tokio::test]
+    async fn get_loaders_hits_fresh_disk_cache_without_network() {
+        let dir = temp_cache_dir("hit");
+        let tags_dir = dir.join("modrinth");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::write(
+            tags_dir.join("tags-loader.json"),
+            r#"[{"name":"fabric","icon":null,"description":null,"supported_project_types":["mod","modpack"]}]"#,
+        )
+        .unwrap();
+
+        let base = ModrinthBase::new(
+            reqwest::Client::new(),
+            Some("http://127.0.0.1:1/".to_string()),
+        )
+        .with_cache(Some(dir.clone()), Duration::from_secs(300));
+        let loaders = base.get_loaders().await.unwrap();
+
+        assert_eq!(loaders.len(), 1);
+        assert_eq!(loaders[0].name, "fabric");
+        assert_eq!(loaders[0].supported_project_types, ["mod", "modpack"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_fresh_cache_falls_back_to_network_and_keeps_file() {
+        let dir = temp_cache_dir("corrupt");
+        let tags_dir = dir.join("modrinth");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        let cache_file = tags_dir.join("tags-loader.json");
+        std::fs::write(&cache_file, "{ not json").unwrap();
+
+        let base = ModrinthBase::new(
+            reqwest::Client::new(),
+            Some("http://127.0.0.1:1/".to_string()),
+        )
+        .with_cache(Some(dir.clone()), Duration::from_secs(300));
+        let err = base.get_loaders().await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::Http { message, .. } if message.starts_with("HTTP 请求失败")),
+            "预期回源后的网络错误，实际：{err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&cache_file).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modrinth_tag_supported_project_types_round_trips() {
+        let tag: ModrinthTag =
+            serde_json::from_str(r#"{"name":"forge","icon":null,"description":null}"#).unwrap();
+        assert!(tag.supported_project_types.is_empty());
+
+        let tag: ModrinthTag =
+            serde_json::from_str(r#"{"name":"datapack","supported_project_types":["datapack"]}"#)
+                .unwrap();
+        assert_eq!(tag.supported_project_types, ["datapack"]);
+        assert_eq!(
+            serde_json::to_string(&tag).unwrap(),
+            r#"{"name":"datapack","supported_project_types":["datapack"]}"#
+        );
+    }
+
+    #[test]
+    fn v3_category_tags_expose_slug_and_project_type() {
+        let raw = r#"[
+            {
+                "icon": "https://cdn.modrinth.com/data/cached_images/a.png",
+                "name": "Adventure",
+                "project_type": "mod",
+                "header": "https://cdn.modrinth.com/data/cached_images/b.webp",
+                "slug": "adventure",
+                "description": "Adventure and exploration"
+            },
+            {
+                "icon": "https://cdn.modrinth.com/data/cached_images/c.png",
+                "name": "Modded",
+                "project_type": "modpack",
+                "header": null,
+                "slug": "modded",
+                "description": "Modpacks"
+            }
+        ]"#;
+
+        let tags: Vec<ModrinthTag> = serde_json::from_str(raw).unwrap();
+
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].slug.as_deref(), Some("adventure"));
+        assert_eq!(tags[0].project_type.as_deref(), Some("mod"));
+        assert_eq!(tags[1].slug.as_deref(), Some("modded"));
+        assert_eq!(tags[1].project_type.as_deref(), Some("modpack"));
+        assert!(tags[0].supported_project_types.is_empty());
+    }
+
+    #[test]
+    fn v2_loader_tags_have_supported_project_types_and_no_slug() {
+        let raw = r#"[{"icon":"https://cdn.modrinth.com/data/cached_images/d.png","name":"bukkit","supported_project_types":["plugin"]}]"#;
+
+        let tags: Vec<ModrinthTag> = serde_json::from_str(raw).unwrap();
+
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "bukkit");
+        assert_eq!(tags[0].supported_project_types, ["plugin"]);
+        assert_eq!(tags[0].slug, None);
+        assert_eq!(tags[0].project_type, None);
     }
 }
