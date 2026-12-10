@@ -70,7 +70,7 @@ impl JavaProvider for JavaProviderService {
 
     /// 从 java 可执行文件路径读大版本（源：GetJavaMajorVersion）
     fn java_major_from_path(&self, java_path: &Path) -> Option<i32> {
-        crate::services::java::scanner::java_major_from_path(java_path)
+        crate::util::java_version::java_major_from_path(java_path)
     }
 
     /// 获取 Java 包下载列表（源：GetPackages）

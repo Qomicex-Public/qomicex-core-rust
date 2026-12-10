@@ -30,11 +30,11 @@ use crate::models::version_metadata::{
     ArgumentItem, CompleteVersionMetadata, Library, VersionArguments,
 };
 use crate::net::NetworkConfig;
-use crate::services::version::loader_detect;
 use crate::services::version::locator_miss::AssetIndexData;
 use crate::util::file_helper::validate_file_hash;
 use crate::util::json_helper;
 use crate::util::lib_helper::{check_libs_ver, is_rules_suitable, merge_libraries};
+use crate::util::loader_detect;
 use crate::util::version_json;
 
 /// 下载源镜像配置（源：DefaultVersionLocator 内嵌套私有类 DownloadSource；
