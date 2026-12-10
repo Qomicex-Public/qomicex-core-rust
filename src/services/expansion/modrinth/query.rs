@@ -38,6 +38,8 @@
 //!   非 API 契约）；Rust HashMap 无序 → into_values()。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -59,6 +61,10 @@ pub(crate) struct ModrinthBase {
     http: reqwest::Client,
     /// 基础 URL（源：`_baseUrl`，构造时 `(baseUrl ?? Default).TrimEnd('/') + "/"`）
     base_url: String,
+    /// 磁盘缓存目录（源无对应；`None` = 不缓存）
+    cache_dir: Option<PathBuf>,
+    /// 缓存有效期（源：`CoreOptions.CacheExpiry`）
+    cache_ttl: Duration,
 }
 
 impl ModrinthBase {
@@ -74,7 +80,40 @@ impl ModrinthBase {
         Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string() + "/",
+            cache_dir: None,
+            cache_ttl: Duration::ZERO,
         }
+    }
+
+    /// 配置磁盘缓存（源无对应；`cache_dir` 为 `None` 时行为不变）。
+    pub(crate) fn with_cache(mut self, cache_dir: Option<PathBuf>, cache_ttl: Duration) -> Self {
+        self.cache_dir = cache_dir;
+        self.cache_ttl = cache_ttl;
+        self
+    }
+
+    /// 带磁盘缓存的 GET：`{cache_dir}/modrinth/{cache_key}.json` 未过期时直接读文件。
+    ///
+    /// 写缓存失败只告警，不影响返回值；请求失败不写缓存。
+    async fn cached_get(&self, cache_key: &str, url: &str) -> Result<String, Error> {
+        let Some(cache_dir) = &self.cache_dir else {
+            return self.get_data(url).await;
+        };
+        let path = cache_dir.join("modrinth").join(format!("{cache_key}.json"));
+        if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified())
+            && modified.elapsed().is_ok_and(|age| age < self.cache_ttl)
+            && let Ok(body) = std::fs::read_to_string(&path)
+        {
+            return Ok(body);
+        }
+
+        let body = self.get_data(url).await?;
+        let written = std::fs::create_dir_all(cache_dir.join("modrinth"))
+            .and_then(|()| std::fs::write(&path, &body));
+        if let Err(e) = written {
+            eprintln!("Modrinth 缓存写入失败（{}）：{e}", path.display());
+        }
+        Ok(body)
     }
 
     /// GET 请求并返回响应体文本（源：`GetDataAsync`）。
@@ -165,7 +204,10 @@ impl ModrinthBase {
         }
 
         let body = self
-            .get_data(&format!("{}v2/tag/{}", self.base_url, tag_type))
+            .cached_get(
+                &format!("tags-{tag_type}"),
+                &format!("{}v2/tag/{}", self.base_url, tag_type),
+            )
             .await?;
         let list: Option<Vec<ModrinthTag>> = serde_json::from_str(&body).map_err(json_err)?;
         Ok(list.unwrap_or_default())
@@ -463,7 +505,10 @@ impl ModrinthSource for ModrinthBase {
     /// `new ModrinthTag(t, null, null)`）；null → 空列表（源 `?? []`）。
     async fn get_project_types(&self) -> Result<Vec<ModrinthTag>, Error> {
         let body = self
-            .get_data(&format!("{}v2/tag/project_type", self.base_url))
+            .cached_get(
+                "project-types",
+                &format!("{}v2/tag/project_type", self.base_url),
+            )
             .await?;
         let string_tags: Option<Vec<String>> = serde_json::from_str(&body).map_err(json_err)?;
         Ok(string_tags
@@ -473,6 +518,7 @@ impl ModrinthSource for ModrinthBase {
                 name: t,
                 icon: None,
                 description: None,
+                supported_project_types: Vec::new(),
             })
             .collect())
     }
@@ -590,5 +636,59 @@ fn json_err(e: serde_json::Error) -> Error {
         message: format!("JSON 解析失败: {e}"),
         status: None,
         source: Some(Box::new(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cache_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-modrinth-cache-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[tokio::test]
+    async fn get_loaders_hits_fresh_disk_cache_without_network() {
+        let dir = temp_cache_dir("hit");
+        let tags_dir = dir.join("modrinth");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::write(
+            tags_dir.join("tags-loader.json"),
+            r#"[{"name":"fabric","icon":null,"description":null,"supported_project_types":["mod","modpack"]}]"#,
+        )
+        .unwrap();
+
+        let base = ModrinthBase::new(
+            reqwest::Client::new(),
+            Some("http://127.0.0.1:1/".to_string()),
+        )
+        .with_cache(Some(dir.clone()), Duration::from_secs(300));
+        let loaders = base.get_loaders().await.unwrap();
+
+        assert_eq!(loaders.len(), 1);
+        assert_eq!(loaders[0].name, "fabric");
+        assert_eq!(loaders[0].supported_project_types, ["mod", "modpack"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modrinth_tag_supported_project_types_round_trips() {
+        let tag: ModrinthTag =
+            serde_json::from_str(r#"{"name":"forge","icon":null,"description":null}"#).unwrap();
+        assert!(tag.supported_project_types.is_empty());
+
+        let tag: ModrinthTag =
+            serde_json::from_str(r#"{"name":"datapack","supported_project_types":["datapack"]}"#)
+                .unwrap();
+        assert_eq!(tag.supported_project_types, ["datapack"]);
+        assert_eq!(
+            serde_json::to_string(&tag).unwrap(),
+            r#"{"name":"datapack","supported_project_types":["datapack"]}"#
+        );
     }
 }

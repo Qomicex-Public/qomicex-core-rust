@@ -92,6 +92,8 @@ pub struct CoreOptions {
     pub descriptions_json_path: Option<String>,
     /// 图标缓存目录（源无对应；Rust 新增：mod 图标 per-jar 内容哈希磁盘缓存）
     pub icon_cache_dir: Option<String>,
+    /// Modrinth 标签接口磁盘缓存目录（源无对应；`None` = 不缓存）
+    pub cache_dir: Option<String>,
     /// 可选代理 URL（`http://` / `https://` / `socks5://`），`None` = 不走代理。
     /// 供核心内部自建 HTTP 客户端使用（与注入客户端的 proxy 语义一致）。
     pub proxy_url: Option<String>,
@@ -122,6 +124,7 @@ impl Default for CoreOptions {
             options_json_path: None,
             descriptions_json_path: None,
             icon_cache_dir: None,
+            cache_dir: None,
             proxy_url: None,
             no_proxy: false,
             ignore_ssl_certs: false,
@@ -229,6 +232,12 @@ impl GameCoreBuilder {
     /// 设置图标缓存目录（源无对应；Rust 新增：mod 图标 per-jar 内容哈希磁盘缓存）。
     pub fn with_icon_cache_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
         self.options.icon_cache_dir = Some(dir.into().to_string_lossy().into_owned());
+        self
+    }
+
+    /// 设置 Modrinth 标签接口缓存目录（源无对应；有效期用 `CoreOptions.cache_expiry`）。
+    pub fn with_cache_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
+        self.options.cache_dir = Some(dir.into().to_string_lossy().into_owned());
         self
     }
 
@@ -508,6 +517,8 @@ impl GameCoreBuilder {
             download_source,
             local_resource_provider,
             http,
+            self.options.cache_dir.as_deref().map(PathBuf::from),
+            self.options.cache_expiry,
         ))
     }
 
