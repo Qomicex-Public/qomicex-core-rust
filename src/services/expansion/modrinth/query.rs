@@ -53,6 +53,47 @@ use crate::models::expansion::modrinth::{
 /// 默认基础 URL（源：`private const string DefaultBaseUrl`，逐字保留）
 const DEFAULT_BASE_URL: &str = "https://api.modrinth.com/";
 
+/// 空标签表与上游失败结果的短重试窗口（旧主仓实现同为 60 秒）。
+const RETRY_WINDOW: Duration = Duration::from_secs(60);
+
+/// 缓存文件包装（带写入时刻与请求结果）。旧版本缓存为裸数组，解析失败即视为未命中。
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedPayload {
+    /// 写入时刻（Unix 秒）
+    fetched_at_unix: i64,
+    /// 上游请求是否成功（`false` 时在短窗口内抑制重试）
+    ok: bool,
+    /// 原始响应文本（`ok = false` 时为空）
+    body: String,
+}
+
+/// 缓存查找结果
+enum CachedLookup {
+    /// 未过期，返回缓存的响应文本
+    Hit(String),
+    /// 失败结果仍在抑制窗口内
+    Suppressed,
+    /// 无缓存 / 已过期 / 无法解析
+    Miss,
+}
+
+/// 当前 Unix 秒（时钟早于纪元时取 0，作为过期缓存处理）
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 响应体是否为空标签列表（`[]`、`null` 或非数组均视为空）
+fn is_empty_tag_list(body: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Array(items)) => items.is_empty(),
+        _ => true,
+    }
+}
+
 /// Modrinth 数据源基类（源：`internal class ModrinthBase : IModrinthSource`）。
 ///
 /// 提供 Modrinth 平台的项目搜索、项目/版本详情、哈希反查与标签列表查询。
@@ -92,61 +133,131 @@ impl ModrinthBase {
         self
     }
 
-    /// 带磁盘缓存的 GET：`{cache_dir}/modrinth/{cache_key}.json` 未过期时直接读文件。
+    /// 缓存文件路径（`cache_dir` 为 `None` 时无缓存文件）。
+    fn cache_path(&self, cache_key: &str) -> Option<PathBuf> {
+        self.cache_dir
+            .as_ref()
+            .map(|dir| dir.join("modrinth").join(format!("{cache_key}.json")))
+    }
+
+    /// 读取缓存并按三种 TTL 判定新鲜度：
+    /// - 成功且列表非空 → `cache_ttl`
+    /// - 成功但列表为空 → `min(cache_ttl, 60s)`，避免上游一次空响应锁死选项
+    /// - 失败结果 → 60s 内直接抑制，不回源
     ///
-    /// 返回 `(响应文本, 是否来自缓存)`。写缓存失败只告警，不影响返回值；
-    /// 请求失败不写缓存。解析与「缓存损坏视为未命中」由调用方负责。
-    async fn cached_get(&self, cache_key: &str, url: &str) -> Result<(String, bool), Error> {
-        let Some(cache_dir) = &self.cache_dir else {
-            return Ok((self.get_data(url).await?, false));
+    /// 文件不存在、解析失败（含旧版裸数组格式）或已过期 → 未命中。
+    fn lookup_cache(&self, cache_key: &str) -> CachedLookup {
+        let Some(path) = self.cache_path(cache_key) else {
+            return CachedLookup::Miss;
         };
-        let path = cache_dir.join("modrinth").join(format!("{cache_key}.json"));
-        if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified())
-            && modified.elapsed().is_ok_and(|age| age < self.cache_ttl)
-            && let Ok(body) = std::fs::read_to_string(&path)
-        {
-            return Ok((body, true));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return CachedLookup::Miss;
+        };
+        let Ok(payload) = serde_json::from_str::<CachedPayload>(&text) else {
+            return CachedLookup::Miss;
+        };
+        let now = now_unix();
+        if payload.fetched_at_unix > now {
+            return CachedLookup::Miss;
         }
-        Ok((self.fetch_and_cache(cache_key, url).await?, false))
+        let age = Duration::from_secs((now - payload.fetched_at_unix) as u64);
+        if !payload.ok {
+            return if age < RETRY_WINDOW {
+                CachedLookup::Suppressed
+            } else {
+                CachedLookup::Miss
+            };
+        }
+        let ttl = if is_empty_tag_list(&payload.body) {
+            self.cache_ttl.min(RETRY_WINDOW)
+        } else {
+            self.cache_ttl
+        };
+        if age < ttl {
+            CachedLookup::Hit(payload.body)
+        } else {
+            CachedLookup::Miss
+        }
     }
 
-    /// 请求网络并原子写缓存：先写 `<key>.json.tmp` 再 `rename` 覆盖目标，
+    /// 原子写缓存：先写 `<key>.json.tmp` 再 `rename` 覆盖目标，
     /// 避免进程中断留下截断 JSON。写失败只告警并清理临时文件。
-    async fn fetch_and_cache(&self, cache_key: &str, url: &str) -> Result<String, Error> {
-        let body = self.get_data(url).await?;
-        if let Some(cache_dir) = &self.cache_dir {
-            let dir = cache_dir.join("modrinth");
-            let path = dir.join(format!("{cache_key}.json"));
-            let mut tmp_name = path.clone().into_os_string();
-            tmp_name.push(".tmp");
-            let tmp_path = PathBuf::from(tmp_name);
-            let written = std::fs::create_dir_all(&dir)
-                .and_then(|()| std::fs::write(&tmp_path, &body))
-                .and_then(|()| std::fs::rename(&tmp_path, &path));
-            if let Err(e) = written {
-                eprintln!("Modrinth 缓存写入失败（{}）：{e}", path.display());
-                let _ = std::fs::remove_file(&tmp_path);
+    fn write_cache(&self, cache_key: &str, ok: bool, body: &str) {
+        let Some(path) = self.cache_path(cache_key) else {
+            return;
+        };
+        let payload = CachedPayload {
+            fetched_at_unix: now_unix(),
+            ok,
+            body: body.to_string(),
+        };
+        let text = match serde_json::to_string(&payload) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("Modrinth 缓存序列化失败（{}）：{e}", path.display());
+                return;
             }
+        };
+        let mut tmp_name = path.clone().into_os_string();
+        tmp_name.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_name);
+        let written = path
+            .parent()
+            .map_or_else(
+                || Err(std::io::Error::other("缓存路径无父目录")),
+                std::fs::create_dir_all,
+            )
+            .and_then(|()| std::fs::write(&tmp_path, &text))
+            .and_then(|()| std::fs::rename(&tmp_path, &path));
+        if let Err(e) = written {
+            eprintln!("Modrinth 缓存写入失败（{}）：{e}", path.display());
+            let _ = std::fs::remove_file(&tmp_path);
         }
-        Ok(body)
     }
 
-    /// 取 JSON 并反序列化；解析缓存内容失败时视为未命中，回源重取并重写缓存，
-    /// 此时网络失败才返回网络错误。
+    /// 取 JSON：命中且可解析则直接用；缓存内容损坏视为未命中回源；
+    /// 失败抑制窗口内直接返回错误，不请求网络。
     async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
         cache_key: &str,
         url: &str,
     ) -> Result<T, Error> {
-        let (body, from_cache) = self.cached_get(cache_key, url).await?;
-        match serde_json::from_str(&body) {
-            Ok(value) => Ok(value),
-            Err(_) if from_cache => {
-                let body = self.fetch_and_cache(cache_key, url).await?;
-                serde_json::from_str(&body).map_err(json_err)
+        match self.lookup_cache(cache_key) {
+            CachedLookup::Hit(body) => {
+                if let Ok(value) = serde_json::from_str(&body) {
+                    return Ok(value);
+                }
             }
-            Err(e) => Err(json_err(e)),
+            CachedLookup::Suppressed => {
+                return Err(Error::Http {
+                    message: format!(
+                        "Modrinth 上游近期请求失败，{} 秒内跳过重试",
+                        RETRY_WINDOW.as_secs()
+                    ),
+                    status: None,
+                    source: None,
+                });
+            }
+            CachedLookup::Miss => {}
         }
+        self.fetch_json(cache_key, url).await
+    }
+
+    /// 请求网络；成功写 `ok: true`，失败写 `ok: false`（短窗口内抑制重试）后返回原错误。
+    async fn fetch_json<T: serde::de::DeserializeOwned>(
+        &self,
+        cache_key: &str,
+        url: &str,
+    ) -> Result<T, Error> {
+        let body = match self.get_data(url).await {
+            Ok(body) => body,
+            Err(e) => {
+                self.write_cache(cache_key, false, "");
+                return Err(e);
+            }
+        };
+        self.write_cache(cache_key, true, &body);
+        serde_json::from_str(&body).map_err(json_err)
     }
 
     /// GET 请求并返回响应体文本（源：`GetDataAsync`）。
@@ -694,23 +805,41 @@ mod tests {
         dir
     }
 
-    #[tokio::test]
-    async fn get_loaders_hits_fresh_disk_cache_without_network() {
-        let dir = temp_cache_dir("hit");
+    fn write_cache_entry(dir: &std::path::Path, cache_key: &str, ok: bool, body: &str, age: i64) {
         let tags_dir = dir.join("modrinth");
         std::fs::create_dir_all(&tags_dir).unwrap();
+        let payload = serde_json::json!({
+            "fetchedAtUnix": now_unix() - age,
+            "ok": ok,
+            "body": body,
+        });
         std::fs::write(
-            tags_dir.join("tags-loader.json"),
-            r#"[{"name":"fabric","icon":null,"description":null,"supported_project_types":["mod","modpack"]}]"#,
+            tags_dir.join(format!("{cache_key}.json")),
+            payload.to_string(),
         )
         .unwrap();
+    }
 
-        let base = ModrinthBase::new(
+    fn base_with_cache(dir: &std::path::Path) -> ModrinthBase {
+        ModrinthBase::new(
             reqwest::Client::new(),
             Some("http://127.0.0.1:1/".to_string()),
         )
-        .with_cache(Some(dir.clone()), Duration::from_secs(300));
-        let loaders = base.get_loaders().await.unwrap();
+        .with_cache(Some(dir.to_path_buf()), Duration::from_secs(300))
+    }
+
+    #[tokio::test]
+    async fn get_loaders_hits_fresh_disk_cache_without_network() {
+        let dir = temp_cache_dir("hit");
+        write_cache_entry(
+            &dir,
+            "tags-loader",
+            true,
+            r#"[{"name":"fabric","icon":null,"description":null,"supported_project_types":["mod","modpack"]}]"#,
+            0,
+        );
+
+        let loaders = base_with_cache(&dir).get_loaders().await.unwrap();
 
         assert_eq!(loaders.len(), 1);
         assert_eq!(loaders[0].name, "fabric");
@@ -719,25 +848,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corrupt_fresh_cache_falls_back_to_network_and_keeps_file() {
+    async fn empty_cached_list_is_served_from_cache() {
+        let dir = temp_cache_dir("empty");
+        write_cache_entry(&dir, "tags-loader", true, "[]", 0);
+
+        let loaders = base_with_cache(&dir).get_loaders().await.unwrap();
+
+        assert!(loaders.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_cached_list_expires_after_retry_window() {
+        let dir = temp_cache_dir("empty-stale");
+        write_cache_entry(&dir, "tags-loader", true, "[]", 61);
+
+        let err = base_with_cache(&dir).get_loaders().await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::Http { message, .. } if message.starts_with("HTTP 请求失败")),
+            "空列表超过 60 秒应回源，实际：{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_result_within_window_skips_network() {
+        let dir = temp_cache_dir("suppress");
+        write_cache_entry(&dir, "tags-loader", false, "", 0);
+
+        let err = base_with_cache(&dir).get_loaders().await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::Http { message, .. } if message.contains("跳过重试")),
+            "预期失败抑制错误而非网络错误，实际：{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_bare_array_cache_is_treated_as_miss() {
+        let dir = temp_cache_dir("legacy");
+        let tags_dir = dir.join("modrinth");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::write(
+            tags_dir.join("tags-loader.json"),
+            r#"[{"name":"fabric","supported_project_types":["mod"]}]"#,
+        )
+        .unwrap();
+
+        let err = base_with_cache(&dir).get_loaders().await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::Http { message, .. } if message.starts_with("HTTP 请求失败")),
+            "旧格式缓存应视为未命中回源，实际：{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_cache_falls_back_to_network_and_records_failure() {
         let dir = temp_cache_dir("corrupt");
         let tags_dir = dir.join("modrinth");
         std::fs::create_dir_all(&tags_dir).unwrap();
         let cache_file = tags_dir.join("tags-loader.json");
         std::fs::write(&cache_file, "{ not json").unwrap();
 
-        let base = ModrinthBase::new(
-            reqwest::Client::new(),
-            Some("http://127.0.0.1:1/".to_string()),
-        )
-        .with_cache(Some(dir.clone()), Duration::from_secs(300));
-        let err = base.get_loaders().await.unwrap_err();
+        let err = base_with_cache(&dir).get_loaders().await.unwrap_err();
 
         assert!(
             matches!(&err, Error::Http { message, .. } if message.starts_with("HTTP 请求失败")),
             "预期回源后的网络错误，实际：{err:?}"
         );
-        assert_eq!(std::fs::read_to_string(&cache_file).unwrap(), "{ not json");
+        let payload: CachedPayload =
+            serde_json::from_str(&std::fs::read_to_string(&cache_file).unwrap()).unwrap();
+        assert!(!payload.ok);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
