@@ -30,11 +30,11 @@ use crate::models::version_metadata::{
     ArgumentItem, CompleteVersionMetadata, Library, VersionArguments,
 };
 use crate::net::NetworkConfig;
+use crate::services::version::loader_detect;
 use crate::services::version::locator_miss::AssetIndexData;
 use crate::util::file_helper::validate_file_hash;
 use crate::util::json_helper;
 use crate::util::lib_helper::{check_libs_ver, is_rules_suitable, merge_libraries};
-use crate::util::loader_detect;
 use crate::util::version_json;
 
 /// 下载源镜像配置（源：DefaultVersionLocator 内嵌套私有类 DownloadSource；
@@ -378,9 +378,16 @@ impl VersionLocator for DefaultVersionLocator {
             .collect()
     }
 
-    /// 从版本 JSON 判定加载器（委托共享 loader_detect 实现）
-    fn detect_loaders_from_json(&self, root: &serde_json::Value) -> Vec<ModloaderInfo> {
-        loader_detect::detect_loaders_from_json(root)
+    /// 判定加载器（委托共享 loader_detect 实现）
+    fn detect_loaders(
+        &self,
+        library_names: &[String],
+        main_class: &str,
+        id: &str,
+        inherits_from: Option<&str>,
+        game_arguments: &[String],
+    ) -> Vec<ModloaderInfo> {
+        loader_detect::detect_loaders(library_names, main_class, id, inherits_from, game_arguments)
     }
 
     /// 获取本地版本元数据（源：GetVersionMetadata；C# `CompleteVersionMetadata?` → Option；

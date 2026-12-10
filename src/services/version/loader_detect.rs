@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Qomicex Launcher Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! 加载器探测（纯无状态解析，供 trait 与 JNI 共用）。
+//! 加载器探测（共享实现）。
 //!
 //! 语义来自后端 `neckend` 的 `detect_loaders`（逐条对齐 C# `DefaultVersionLocator.GetModloaderType`
 //! 并补 inheritsFrom 猜测）：
@@ -41,7 +41,7 @@ fn push_unique(types: &mut Vec<ModloaderInfo>, r#type: ModloaderType, version: S
 }
 
 /// 从已展开的 libraries / arguments.game 判定加载器。
-pub fn detect_loaders(
+pub(crate) fn detect_loaders(
     library_names: &[String],
     main_class: &str,
     id: &str,
@@ -221,7 +221,7 @@ pub fn detect_loaders(
 }
 
 /// 直接从版本 JSON 判定加载器。
-pub fn detect_loaders_from_json(root: &Value) -> Vec<ModloaderInfo> {
+pub(crate) fn detect_loaders_from_json(root: &Value) -> Vec<ModloaderInfo> {
     let library_names: Vec<String> = root
         .get("libraries")
         .and_then(|v| v.as_array())
