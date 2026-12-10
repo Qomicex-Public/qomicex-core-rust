@@ -8,9 +8,10 @@
 //! B4 定案"options.rs 纯同步无需"）。
 //!
 //! 语义要点：
-//! - options.txt 逐字格式：空行/纯空白行跳过、`#` 注释行跳过；分隔符取行内首个 `=`，
-//!   否则 `:`（`.Contains('=') ? '=' : ':'`），只按首个分隔符分割（.NET Split(sep, 2)），
-//!   键值两侧 Trim；写回**恒为 `key:value` 冒号 + `\n`**（源 WriteLine），UTF-8 无 BOM。
+//! - options.txt 逐字格式：空行/纯空白行跳过、`#` 注释行跳过；分隔符取行内**最早出现**的
+//!   `:` 或 `=`（后端 `services/options.rs` 同语义；值里可含 `=`，如
+//!   `resourcePacks:["a=b.zip"]`），键取分隔符前、值取分隔符后，两侧 Trim；
+//!   无分隔符的行跳过。写回**恒为 `key:value` 冒号 + `\n`**（源 WriteLine），UTF-8 无 BOM。
 //! - 写回顺序保真：源 Dictionary 迭代序 == 插入序 → 内部以 `Vec<(String, String)>` 有序快照
 //!   （已存在 key 原位替换、新 key 追加，同 .NET Dictionary 语义），SetOption→Save 往返
 //!   保持文件行序；契约 `load()` 返回的 GameOptionsSnapshot 再转为 HashMap（模型已定案）。
@@ -236,9 +237,9 @@ impl OptionsProvider {
     /// SetOption→Save 写回顺序保真，upsert 语义同 .NET Dictionary）：
     /// - 文件不存在 → 空快照（源 File.Exists 失败分支）；
     /// - 逐行：空行/纯空白行跳过（IsNullOrWhiteSpace）、`#` 开头注释行跳过；
-    /// - 分隔符：行内含 `=` 用 `=`，否则 `:`；只按首个分隔符分割
-    ///   （.NET Split(sep, 2) == split_once）；无分隔符的行（分割仅 1 段）跳过；
-    /// - 键值两侧 Trim；重复键原位替换、新键追加（源 `dict[key] = value`）。
+    /// - 分隔符：取行内**最早出现**的 `:` 或 `=`（值里可能含 `=`，先判 `=` 会截断
+    ///   `resourcePacks:["a=b.zip"]`）；键取分隔符前、值取分隔符后，两侧 Trim；
+    ///   无分隔符的行跳过；重复键原位替换、新键追加（源 `dict[key] = value`）。
     fn load_internal(&self) -> Vec<(String, String)> {
         let mut dict: Vec<(String, String)> = Vec::new();
         let option_file_path = self.get_option_file_path();
@@ -255,9 +256,14 @@ impl OptionsProvider {
             if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
-            let sep = if line.contains('=') { '=' } else { ':' };
-            if let Some((key, value)) = line.split_once(sep) {
-                upsert(&mut dict, key.trim().to_string(), value.trim().to_string());
+            if let Some(index) = line.find([':', '=']) {
+                let (key, value) = line.split_at(index);
+                // 分隔符是 ASCII，value 从第 1 字节起必为字符边界
+                upsert(
+                    &mut dict,
+                    key.trim().to_string(),
+                    value[1..].trim().to_string(),
+                );
             }
         }
         dict
@@ -266,9 +272,12 @@ impl OptionsProvider {
     /// 写回 options.txt（源：Save(Dictionary)）：
     /// 每行 `{key}:{value}`（冒号分隔 + `\n`，源 WriteLine），UTF-8 无 BOM（源 StreamWriter
     /// 默认编码）；StreamWriter 截断语义 == File::create；IO 失败由调用方映射为 `Error`。
-    /// 不创建父目录（源同行为）。
+    /// 先建父目录（后端同行为）：首次写入时实例版本目录可能尚不存在。
     fn save_internal(&self, config: &[(String, String)]) -> std::io::Result<()> {
         let option_file_path = self.get_option_file_path();
+        if let Some(parent) = option_file_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let mut writer = BufWriter::new(fs::File::create(&option_file_path)?);
         for (key, value) in config {
             writeln!(writer, "{key}:{value}")?;
@@ -567,8 +576,78 @@ mod tests {
             "{message}"
         );
 
+        // options.txt 是目录 → File::create 失败
+        fs::create_dir_all(
+            root.join("versions")
+                .join("missing-dir")
+                .join("options.txt"),
+        )
+        .unwrap();
         let message = options.set_option("toggle", "on").unwrap_err().to_string();
         assert!(message.contains("写入 options.txt 失败"), "{message}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_takes_earliest_separator_and_round_trips_value_with_equals() {
+        let root = temp_root("separator");
+        let version_dir = "1.20.1-Forge-47.1.0";
+        let instance_root = root.join("versions").join(version_dir);
+        fs::create_dir_all(&instance_root).unwrap();
+        fs::write(
+            instance_root.join("options.txt"),
+            "resourcePacks:[\"a=b.zip\"]\nfov=0.5\n",
+        )
+        .unwrap();
+
+        let options = provider(&root, version_dir, "1.20.1");
+        assert_eq!(options.get_current_value("resourcePacks"), "[\"a=b.zip\"]");
+        assert_eq!(options.get_current_value("fov"), "0.5");
+
+        options.set_option("fov", "0.75").unwrap();
+
+        let written = fs::read_to_string(instance_root.join("options.txt")).unwrap();
+        assert!(written.contains("resourcePacks:[\"a=b.zip\"]"), "{written}");
+        assert!(written.contains("fov:0.75"), "{written}");
+        assert_eq!(options.get_current_value("resourcePacks"), "[\"a=b.zip\"]");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_skips_blank_comment_and_separatorless_lines() {
+        let root = temp_root("skip");
+        let version_dir = "1.20.1-Forge-47.1.0";
+        let instance_root = root.join("versions").join(version_dir);
+        fs::create_dir_all(&instance_root).unwrap();
+        fs::write(
+            instance_root.join("options.txt"),
+            "#comment\n\n   \nno-separator\ntoggle:on\n",
+        )
+        .unwrap();
+
+        let options = provider(&root, version_dir, "1.20.1");
+        let current = options.get_current_options();
+        assert_eq!(current.len(), 1, "{current:?}");
+        assert_eq!(current[0].option_name, "toggle");
+        assert_eq!(current[0].option_value, "on");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_option_creates_missing_parent_directory() {
+        let root = temp_root("mkdir");
+        let version_dir = "1.20.1-Forge-47.1.0";
+        let options = provider(&root, version_dir, "1.20.1");
+
+        options.set_option("toggle", "on").unwrap();
+
+        let written =
+            fs::read_to_string(root.join("versions").join(version_dir).join("options.txt"))
+                .unwrap();
+        assert_eq!(written, "toggle:on\n");
 
         let _ = fs::remove_dir_all(&root);
     }
