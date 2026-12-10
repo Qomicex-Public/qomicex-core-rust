@@ -176,7 +176,7 @@ impl MicrosoftAuthProvider {
 ///
 /// 非 2xx / JSON 解析失败 / id 或 name 为空 → `Ok(None)`；网络异常 → `Err`。
 /// 后端 `/auth/microsoft/info` 直接复用，避免第二份同样的请求与解析逻辑。
-pub async fn fetch_minecraft_profile(
+pub(crate) async fn fetch_minecraft_profile(
     http: &reqwest::Client,
     mc_token: &str,
 ) -> Result<Option<(String, String)>, String> {
@@ -237,6 +237,21 @@ impl AuthProvider for MicrosoftAuthProvider {
     /// 作废访问令牌（源：InvalidateAsync，空实现）
     async fn invalidate(&self, _access_token: &str) -> Result<(), Error> {
         Ok(())
+    }
+
+    /// 查询 Minecraft 角色档案（`(uuid, name)`）。
+    /// 非 2xx / 解析失败 / id 或 name 为空 → Ok(None)；网络异常 → Err。
+    async fn fetch_minecraft_profile(
+        &self,
+        access_token: &str,
+    ) -> Result<Option<(String, String)>, Error> {
+        self.get_minecraft_profile(access_token)
+            .await
+            .map_err(|message| Error::Http {
+                message,
+                status: None,
+                source: None,
+            })
     }
 
     /// 启动设备码登录流程（源：StartDeviceCodeAsync）。

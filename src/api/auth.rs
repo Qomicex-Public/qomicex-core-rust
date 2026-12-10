@@ -79,4 +79,13 @@ pub trait AuthProvider: Send + Sync {
             error_message: Some("此认证方式不支持令牌刷新".to_string()),
         })
     }
+
+    /// 查询 Minecraft 角色档案，返回 `(uuid, name)`（源：GetMinecraftProfileAsync）。
+    /// 默认实现：此认证方式没有可查询的角色档案。
+    async fn fetch_minecraft_profile(
+        &self,
+        _access_token: &str,
+    ) -> Result<Option<(String, String)>, Error> {
+        Ok(None)
+    }
 }

@@ -378,6 +378,11 @@ impl VersionLocator for DefaultVersionLocator {
             .collect()
     }
 
+    /// 从版本 JSON 判定加载器（委托共享 loader_detect 实现）
+    fn detect_loaders_from_json(&self, root: &serde_json::Value) -> Vec<ModloaderInfo> {
+        loader_detect::detect_loaders_from_json(root)
+    }
+
     /// 获取本地版本元数据（源：GetVersionMetadata；C# `CompleteVersionMetadata?` → Option；
     /// 空 id → None；缓存未命中读 `{versionsRoot}/{id}/{id}.json`，成功写回缓存）
     fn get_version_metadata(&self, version_id: &str) -> Option<CompleteVersionMetadata> {

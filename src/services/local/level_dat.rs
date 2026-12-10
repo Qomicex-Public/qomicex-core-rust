@@ -35,24 +35,18 @@ use std::path::Path;
 
 use crate::error::Error;
 use crate::models::expansion::local::{LevelDatSettings, LevelGameRules};
+use crate::models::local::LevelInfo;
 use crate::util::nbt_full::{self, NbtCompound, NbtValue};
 
 /// level.dat 写前安全备份文件名
 const BACKUP_FILE: &str = "level.dat.qomicex.bak";
-
-/// level.dat 中供外部只读展示的元信息（世界名称 / 种子）。
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct LevelInfo {
-    pub name: Option<String>,
-    pub seed: Option<i64>,
-}
 
 /// 读取 level.dat 的世界名称与种子（不做写入）。
 ///
 /// 文件缺失 / 解压 / 解析失败 → `None`；`Data` 缺失 → 两个字段都为 `None`。
 /// 种子优先 `Data.WorldGenSettings.seed`，回退 `Data.RandomSeed`（旧格式）；
 /// 两者都接受 Byte/Short/Int/Long（旧存档的种子不一定是 Long）。
-pub fn read_level_info(level_dat: &Path) -> Option<LevelInfo> {
+pub(crate) fn read_level_info(level_dat: &Path) -> Option<LevelInfo> {
     let bytes = std::fs::read(level_dat).ok()?;
     let root = nbt_full::read(&bytes).ok()?;
     let data = match root.get("Data") {

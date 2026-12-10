@@ -88,6 +88,15 @@ impl ModloaderType {
     }
 }
 
+/// level.dat 中供外部只读展示的元信息（世界名称 / 种子）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LevelInfo {
+    /// 世界名称（`Data.LevelName`）
+    pub name: Option<String>,
+    /// 世界种子（优先 `Data.WorldGenSettings.seed`，回退 `Data.RandomSeed`）
+    pub seed: Option<i64>,
+}
+
 /// 表示版本清单缓存信息
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
