@@ -13,7 +13,7 @@
 //! - GET  `{base}v2/project/{id}/version`
 //! - GET  `{base}v2/version/{id}`
 //! - POST `{base}v2/version_files`（body：`{"hashes":[...],"algorithm":"sha1"}`，源 VersionFilesRequest）
-//! - GET  `{base}v2/tag/category` / `{base}v2/tag/loader` / `{base}v2/tag/project_type`
+//! - GET  `{base}v3/tag/category` / `{base}v2/tag/loader` / `{base}v2/tag/project_type`
 //!
 //! 依赖类说明（源同目录 6 个派生类 Mods/DataPacks/Modpacks/ResourcePacks/Shaders/Worlds.cs）：
 //! **不移植为独立类型** —— 它们仅把 `SearchAsync` 的 `projectType` 固化为常量后转调基类，
@@ -226,7 +226,13 @@ impl ModrinthBase {
     ///
     /// 空/空白 tagType → Error::Params（源 ArgumentException.ThrowIfNullOrEmpty）；
     /// 响应为标签对象列表，null → 空列表（源 `?? []`）。
-    async fn get_tags(&self, tag_type: &str) -> Result<Vec<ModrinthTag>, Error> {
+    /// `api_version` 指定端点版本（`v2` / `v3`），缓存 key 不带版本号，
+    /// 切换端点不使旧缓存失效。
+    async fn get_tags_at(
+        &self,
+        api_version: &str,
+        tag_type: &str,
+    ) -> Result<Vec<ModrinthTag>, Error> {
         if tag_type.is_empty() {
             return Err(Error::Params {
                 message: format!(
@@ -239,7 +245,7 @@ impl ModrinthBase {
         let list: Option<Vec<ModrinthTag>> = self
             .get_json(
                 &format!("tags-{tag_type}"),
-                &format!("{}v2/tag/{}", self.base_url, tag_type),
+                &format!("{}{api_version}/tag/{}", self.base_url, tag_type),
             )
             .await?;
         Ok(list.unwrap_or_default())
@@ -521,13 +527,16 @@ impl ModrinthSource for ModrinthBase {
     }
 
     /// 获取分类标签列表（源：`GetCategoriesAsync` → `GetTagsAsync("category")`）。
+    ///
+    /// 端点用 v3（主仓生产在用，字段比 v2 更全：带 `slug` / `project_type`）；
+    /// 缓存 key 仍为 `tags-category`。
     async fn get_categories(&self) -> Result<Vec<ModrinthTag>, Error> {
-        self.get_tags("category").await
+        self.get_tags_at("v3", "category").await
     }
 
     /// 获取加载器标签列表（源：`GetLoadersAsync` → `GetTagsAsync("loader")`）。
     async fn get_loaders(&self) -> Result<Vec<ModrinthTag>, Error> {
-        self.get_tags("loader").await
+        self.get_tags_at("v2", "loader").await
     }
 
     /// 获取项目类型标签列表（源：`GetProjectTypesAsync`）。
@@ -549,6 +558,8 @@ impl ModrinthSource for ModrinthBase {
                 name: t,
                 icon: None,
                 description: None,
+                slug: None,
+                project_type: None,
                 supported_project_types: Vec::new(),
             })
             .collect())
@@ -744,5 +755,49 @@ mod tests {
             serde_json::to_string(&tag).unwrap(),
             r#"{"name":"datapack","supported_project_types":["datapack"]}"#
         );
+    }
+
+    #[test]
+    fn v3_category_tags_expose_slug_and_project_type() {
+        let raw = r#"[
+            {
+                "icon": "https://cdn.modrinth.com/data/cached_images/a.png",
+                "name": "Adventure",
+                "project_type": "mod",
+                "header": "https://cdn.modrinth.com/data/cached_images/b.webp",
+                "slug": "adventure",
+                "description": "Adventure and exploration"
+            },
+            {
+                "icon": "https://cdn.modrinth.com/data/cached_images/c.png",
+                "name": "Modded",
+                "project_type": "modpack",
+                "header": null,
+                "slug": "modded",
+                "description": "Modpacks"
+            }
+        ]"#;
+
+        let tags: Vec<ModrinthTag> = serde_json::from_str(raw).unwrap();
+
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].slug.as_deref(), Some("adventure"));
+        assert_eq!(tags[0].project_type.as_deref(), Some("mod"));
+        assert_eq!(tags[1].slug.as_deref(), Some("modded"));
+        assert_eq!(tags[1].project_type.as_deref(), Some("modpack"));
+        assert!(tags[0].supported_project_types.is_empty());
+    }
+
+    #[test]
+    fn v2_loader_tags_have_supported_project_types_and_no_slug() {
+        let raw = r#"[{"icon":"https://cdn.modrinth.com/data/cached_images/d.png","name":"bukkit","supported_project_types":["plugin"]}]"#;
+
+        let tags: Vec<ModrinthTag> = serde_json::from_str(raw).unwrap();
+
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "bukkit");
+        assert_eq!(tags[0].supported_project_types, ["plugin"]);
+        assert_eq!(tags[0].slug, None);
+        assert_eq!(tags[0].project_type, None);
     }
 }
