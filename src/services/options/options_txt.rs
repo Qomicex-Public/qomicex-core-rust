@@ -14,54 +14,50 @@
 //! - 写回顺序保真：源 Dictionary 迭代序 == 插入序 → 内部以 `Vec<(String, String)>` 有序快照
 //!   （已存在 key 原位替换、新 key 追加，同 .NET Dictionary 语义），SetOption→Save 往返
 //!   保持文件行序；契约 `load()` 返回的 GameOptionsSnapshot 再转为 HashMap（模型已定案）。
-//! - 版本可用性（IsOptionAvailableInVersion）：源 `GameVersion` 为 readonly record struct，
-//!   FirstOrDefault 未命中返回 default（Version=null）→ IsNullOrEmpty → 可用；introducedVersion
-//!   空白 → 恒可用；日期比较为 DateTime → B1 定案 String 保真，比较时经
-//!   util::json_helper::parse_minecraft_datetime 解析，解析失败 ≡ DateTime.MinValue
-//!   （源 TryParse 失败分支），days_from_civil 换算 UTC 总序（详见方法注释）。
+//! - 版本可用性：与后端 `services/options.rs` 同语义的**离线版本号比较**——
+//!   introducedVersion 空白 → 可用；任一侧无法按 `.` 分段解析为整数 → 可用；
+//!   否则逐段比较（缺尾按 0），`current >= introduced` → 可用。不读 manifest、不比发布日期。
 //! - 多语言描述：descriptions.json 为 `HashMap<String, HashMap<String, String>>`（外层语言键、
 //!   内层选项名键，外层键**大小写敏感**——源 `?? new Dictionary(OrdinalIgnoreCase)` 仅作用于
 //!   反序列化得 null 时的回退空字典，行为上空字典无差异）；回退链 language → "en-US" →
 //!   "(无描述)"，每级需命中且非空白（IsNullOrWhiteSpace）。
-//! - ValueKind 推断顺序逐字：Boolean（"true,false"/"false,true"，忽略大小写）→ Range
-//!   （正则逐字）→ Enum（含逗号）→ Text（Range 检查在逗号之前）。
+//! - ValueKind：当前值是 JSON 数组 → "List"；否则按 validValues 推断 Boolean（"true,false"/
+//!   "false,true"，忽略大小写）→ Range（`数字 [-–] 数字`）→ Enum（含逗号）→ Text。
 //! - 无效 JSON：源 JsonDocument.Parse/JsonSerializer.Deserialize 抛异常 → panic!；
 //!   文件 IO 错误 → panic!（同 servers_dat.rs P50 / saves.rs P48 约定）；JSON 字面 `null`
 //!   源回退空字典/空列表（`?? new ...`）→ 反序列化为 Option + unwrap_or_default。
 //!
 //! ⚠️ 差异/UNMAPPED 详见翻译日志（b12-logs/p54-options.md）：
-//! - parse_minecraft_datetime 仅覆盖 ISO-8601 子集（json_helper.rs 已登记），
-//!   .NET TryParse 全格式矩阵不接受；真实 manifest 全为 ISO → 不触发。
 //! - Rust `str::lines()` 不识别裸 `\r` 分隔行（.NET ReadAllLines 识别）；实际 options.txt
 //!   为 \n / \r\n，不触发。
 //! - 非字符串 JSON 值：源 GetString() 抛 InvalidOperationException → 本实现宽容取空串。
-//! - SetOption 不可用：源 InvalidOperationException → panic!（契约无 Result，消息文本逐字保留）。
+//! - SetOption 不可用：契约改为返回 `Result<(), Error>`（`Error::Params`，消息文本逐字保留），
+//!   不再 panic!。
+//! - 实例级构造：启动器实例目录名（如 `1.20.1-Forge-47.1.0`）与游戏版本（`1.20.1`）不同
+//!   → `version_dir` 定位 options.txt，`version` 仍用于版本可用性判断。
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-
-use regex::Regex;
-use serde_json::Value;
 
 use crate::api::options::OptionsProvider as OptionsProviderApi;
+use crate::error::Error;
 use crate::models::local::{
-    GameOption, GameOptionsSnapshot, GameVersion, MinecraftOption, OptionDefinition, OptionViewItem,
+    GameOption, GameOptionsSnapshot, MinecraftOption, OptionDefinition, OptionViewItem,
 };
-use crate::util::json_helper::{MinecraftDateTime, parse_minecraft_datetime};
 
 /// 选项提供方（源：OptionsProvider 具体类，OptionsProvider.cs）。
-/// 持有选项定义（options.json）、多语言描述（descriptions.json）与版本清单（manifest），
+/// 持有选项定义（options.json）与多语言描述（descriptions.json），
 /// 负责 options.txt 的读取/快照/写入与版本可用性过滤。
 /// 契约 trait：crate::api::options::OptionsProvider（13 方法）。
 pub(crate) struct OptionsProvider {
-    /// 版本清单（源字段 `_versions`）
-    versions: Vec<GameVersion>,
     /// 游戏根目录（源字段 `_gameDirectory`）
     game_directory: String,
-    /// 游戏版本（源字段 `_version`，用于版本分段路径与可用性判断）
+    /// 实例版本目录名（options.txt 路径的 `versions/{version_dir}/` 段；
+    /// 启动器实例名如 `1.20.1-Forge-47.1.0`，无 C# 源对应）
+    version_dir: String,
+    /// 游戏版本（源字段 `_version`，用于版本可用性判断）
     version: String,
     /// 是否使用版本分段目录（源字段 `_versionSpecific`）
     version_specific: bool,
@@ -80,14 +76,14 @@ impl OptionsProvider {
     /// 创建选项提供方（源构造函数
     /// `OptionsProvider(string optionsJsonPath, string descriptionsJsonPath,
     /// string minecraftManifest, string gameDirectory, string gameVersion,
-    /// bool versionSpecific)`；`minecraftManifest` 为版本清单 JSON 文本，非路径）。
+    /// bool versionSpecific)`）。⚠️ 签名差异：去掉 `minecraftManifest`——版本可用性
+    /// 改为离线版本号比较，不再读清单。
     /// 源对无效 JSON 抛 JsonException / 文件缺失抛 FileNotFoundException →
     /// panic!（消息含原因）；JSON 字面 `null` 源以 `?? new ...` 回退空集合 →
     /// `Option` 反序列化 + unwrap_or_default，等价。
     pub(crate) fn new(
         options_json_path: &str,
         descriptions_json_path: &str,
-        minecraft_manifest: &str,
         game_directory: String,
         game_version: String,
         version_specific: bool,
@@ -95,70 +91,48 @@ impl OptionsProvider {
         // C#: File.ReadAllText + JsonSerializer.Deserialize(...) ?? new List<MinecraftOption>()
         let options_json = fs::read_to_string(options_json_path)
             .unwrap_or_else(|e| panic!("读取 options.json 失败（{options_json_path}）: {e}"));
-        let options: Vec<MinecraftOption> = serde_json::from_str(&options_json)
+        let desc_json = fs::read_to_string(descriptions_json_path).unwrap_or_else(|e| {
+            panic!("读取 descriptions.json 失败（{descriptions_json_path}）: {e}")
+        });
+        Self::from_json(
+            &options_json,
+            &desc_json,
+            game_directory,
+            game_version.clone(),
+            game_version,
+            version_specific,
+        )
+    }
+
+    /// 从 JSON 文本创建选项提供方（无 C# 源对应：启动器把资源 `include_str!` 内嵌，
+    /// 不落盘为文件）。`version_dir` 只用于 options.txt 路径，
+    /// `game_version` 用于版本可用性判断。
+    /// 无效 JSON → panic!（与 `new` 一致，源 JsonException）。
+    pub(crate) fn from_json(
+        options_json: &str,
+        descriptions_json: &str,
+        game_directory: String,
+        version_dir: String,
+        game_version: String,
+        version_specific: bool,
+    ) -> Self {
+        let options: Vec<MinecraftOption> = serde_json::from_str(options_json)
             .unwrap_or_else(|e| panic!("解析 options.json 失败（源 JsonException）: {e}"));
 
         // C#: ?? new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase)
         // 注：OrdinalIgnoreCase 仅作用于 null 回退分支的空字典 → 行为等价于默认（大小写敏感）
-        let desc_json = fs::read_to_string(descriptions_json_path).unwrap_or_else(|e| {
-            panic!("读取 descriptions.json 失败（{descriptions_json_path}）: {e}")
-        });
         let descriptions: HashMap<String, HashMap<String, String>> =
-            serde_json::from_str(&desc_json)
+            serde_json::from_str(descriptions_json)
                 .unwrap_or_else(|e| panic!("解析 descriptions.json 失败（源 JsonException）: {e}"));
 
         Self {
-            versions: Self::parse_version_manifest(minecraft_manifest),
             game_directory,
+            version_dir,
             version: game_version,
             version_specific,
             options,
             descriptions,
         }
-    }
-
-    /// 解析版本清单（源：ParseVersionManifest，static）：
-    /// - 无效 JSON → 源 JsonDocument.Parse 抛 JsonException → panic!；
-    /// - 缺 `versions` 属性 → 空列表（源 TryGetProperty 失败分支）；
-    /// - 条目取 `id`/`type`/`releaseTime`，缺失或 null → 空串（源 `?? string.Empty` /
-    ///   TryGetProperty 失败分支）；
-    /// - `releaseTime` 源经 DateTime.TryParse（失败 → DateTime.MinValue）；B1 定案
-    ///   DateTime → String 保真 → 此处仅保存原始文本，比较时再解析（失败 ≡ MinValue）。
-    fn parse_version_manifest(manifest_json: &str) -> Vec<GameVersion> {
-        let document: Value = serde_json::from_str(manifest_json)
-            .unwrap_or_else(|e| panic!("解析版本清单 JSON 失败（源 JsonException）: {e}"));
-
-        let Some(versions_element) = document.get("versions") else {
-            return Vec::new();
-        };
-        // 源 EnumerateArray 对非数组抛 InvalidOperationException
-        let array = versions_element
-            .as_array()
-            .expect("版本清单 'versions' 非数组（源 EnumerateArray 抛 InvalidOperationException）");
-
-        array
-            .iter()
-            .map(|version| {
-                let id = version
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let release_type = version
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let release_time_str = version.get("releaseTime").and_then(Value::as_str);
-                // 源：缺失/null → 跳过 TryParse → DateTime.MinValue；原始文本保真
-                let release_date = release_time_str.unwrap_or("").to_string();
-                GameVersion {
-                    version: id,
-                    release_type,
-                    release_date,
-                }
-            })
-            .collect()
     }
 
     /// 按名称查找选项定义（源：FindOption；`StringComparison.Ordinal` → 精确大小写敏感）
@@ -197,6 +171,14 @@ impl OptionsProvider {
             .cloned()
             .unwrap_or_else(|| option.default_value.clone());
 
+        // 当前值是 JSON 数组（resourcePacks/datapacks 等）→ List，覆盖定义推断
+        // （这些 key 的 validValues 为空，原推断为 Text）。
+        let value_kind = if looks_like_list(&current_value) {
+            "List".to_string()
+        } else {
+            Self::infer_value_kind(&option.valid_values)
+        };
+
         OptionDefinition {
             name: option.name.clone(),
             default_value: option.default_value.clone(),
@@ -205,94 +187,21 @@ impl OptionsProvider {
             valid_values_raw: option.valid_values.clone(),
             introduced_version: option.introduced_version.clone(),
             is_available_in_current_version: self.is_option_available_in_version(&option.name),
-            value_kind: Self::infer_value_kind(&option.valid_values),
+            value_kind,
         }
     }
 
-    /// 判断选项在当前版本是否可用（源：IsOptionAvailableInVersion）：
-    /// - 选项不存在 / introducedVersion 空白 → 存在性本身（不存在 → false，空白 → true）；
-    /// - introducedVersion 或当前版本未在清单中 → true
-    ///   （源 GameVersion 为 record struct，FirstOrDefault 未命中返回 default，
-    ///   Version=null → IsNullOrEmpty → true）；
-    /// - 否则比较 `currentVersion.ReleaseDate >= introducedVersion.ReleaseDate`。
+    /// 判断选项在当前版本是否可用（源：IsOptionAvailableInVersion，语义按后端
+    /// `services/options.rs` 的离线版本号比较）：选项不存在 → false；
+    /// introducedVersion 空白 → true；其余见 `is_available_in_version`。
     fn is_option_available_in_version(&self, option_name: &str) -> bool {
         let Some(option) = self.find_option(option_name) else {
             return false;
         };
-        // C#: string.IsNullOrWhiteSpace(option.IntroducedVersion) → option != null
-        if option.introduced_version.trim().is_empty() {
-            return true;
-        }
-
-        // 源 FirstOrDefault（Ordinal 精确匹配）→ Rust find；未命中 ≡ default(GameVersion)
-        let Some(introduced) = self
-            .versions
-            .iter()
-            .find(|v| v.version == option.introduced_version)
-        else {
-            return true;
-        };
-        let Some(current) = self.versions.iter().find(|v| v.version == self.version) else {
-            return true;
-        };
-        // 命中但 Version 为空串（JSON id 缺失）→ IsNullOrEmpty → true
-        if introduced.version.is_empty() || current.version.is_empty() {
-            return true;
-        }
-
-        Self::release_date_ge(current, introduced)
+        is_available_in_version(&option.introduced_version, &self.version)
     }
 
-    /// 日期比较：`current.ReleaseDate >= introduced.ReleaseDate`（源 DateTime 比较；
-    /// B1 定案 String 保真 → 经 parse_minecraft_datetime 解析，解析失败 ≡ DateTime.MinValue，
-    /// 源 TryParse 失败分支 → default(DateTime)）：
-    /// - 双双失败 → MinValue >= MinValue → true；仅 introduced 失败 → true；
-    ///   仅 current 失败 → false；
-    /// - 均成功 → 按 UTC 绝对时刻比较（days_from_civil + 时分秒 − 时区偏移）。
-    ///
-    /// ⚠️ 差异：.NET TryParse 带偏移的串按本机时区换算为 Kind=Local 后比较；同一机器同一
-    /// 时区下为常量平移，相对序不变；跨 DST 边界的极端相邻时间（差 <1h）可能差 1 小时，
-    /// 实际 manifest 发布时间全为 +00:00，不触发（详见翻译日志）。
-    fn release_date_ge(current: &GameVersion, introduced: &GameVersion) -> bool {
-        match (
-            parse_minecraft_datetime(&current.release_date).ok(),
-            parse_minecraft_datetime(&introduced.release_date).ok(),
-        ) {
-            (None, None) => true,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some(current_dt), Some(introduced_dt)) => {
-                Self::instant_rank(&current_dt) >= Self::instant_rank(&introduced_dt)
-            }
-        }
-    }
-
-    /// 时刻绝对序值：自纪元的秒数（时区偏移向东为正，减去偏移还原 UTC）
-    fn instant_rank(dt: &MinecraftDateTime) -> i64 {
-        let days = Self::days_from_civil(dt.year, dt.month, dt.day);
-        days * 86_400
-            + i64::from(dt.hour) * 3_600
-            + i64::from(dt.minute) * 60
-            + i64::from(dt.second)
-            - i64::from(dt.offset_minutes) * 60
-    }
-
-    /// 公历日期 → 自 1970-01-01 的天数（Howard Hinnant days_from_civil 算法；
-    /// 支持负年份与任意公历日期，等价于 .NET DateTime 的日期分量语义）
-    fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-        let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400;
-        let mp = (i64::from(month) + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
-    }
-
-    /// 推断值类型（源：InferValueKind，static；判定顺序逐字）：
-    /// - "true,false"/"false,true"（OrdinalIgnoreCase → eq_ignore_ascii_case）→ "Boolean"；
-    /// - 区间正则（RangePattern）→ "Range"；
-    /// - 含 `,` → "Enum"；否则 → "Text"。
+    /// 推断值类型（语义按后端 `infer_value_kind`）：Boolean → Range → Enum → Text
     fn infer_value_kind(valid_values: &str) -> String {
         if valid_values.eq_ignore_ascii_case("true,false")
             || valid_values.eq_ignore_ascii_case("false,true")
@@ -300,7 +209,7 @@ impl OptionsProvider {
             return "Boolean".to_string();
         }
 
-        if range_pattern().is_match(valid_values) {
+        if looks_like_range(valid_values) {
             return "Range".to_string();
         }
 
@@ -312,12 +221,12 @@ impl OptionsProvider {
     }
 
     /// 选项文件路径（源：GetOptionFilePath）：版本分段 →
-    /// `{gameDirectory}/versions/{version}/options.txt`，否则 `{gameDirectory}/options.txt`
+    /// `{gameDirectory}/versions/{version_dir}/options.txt`，否则 `{gameDirectory}/options.txt`
     fn get_option_file_path(&self) -> PathBuf {
         if self.version_specific {
             return Path::new(&self.game_directory)
                 .join("versions")
-                .join(&self.version)
+                .join(&self.version_dir)
                 .join("options.txt");
         }
         Path::new(&self.game_directory).join("options.txt")
@@ -356,19 +265,15 @@ impl OptionsProvider {
 
     /// 写回 options.txt（源：Save(Dictionary)）：
     /// 每行 `{key}:{value}`（冒号分隔 + `\n`，源 WriteLine），UTF-8 无 BOM（源 StreamWriter
-    /// 默认编码）；StreamWriter 截断语义 == File::create；写失败 → panic! 带路径与 io 错误。
-    fn save_internal(&self, config: &[(String, String)]) {
+    /// 默认编码）；StreamWriter 截断语义 == File::create；IO 失败由调用方映射为 `Error`。
+    /// 不创建父目录（源同行为）。
+    fn save_internal(&self, config: &[(String, String)]) -> std::io::Result<()> {
         let option_file_path = self.get_option_file_path();
-        let file = fs::File::create(&option_file_path)
-            .unwrap_or_else(|e| panic!("创建 options.txt 失败（{option_file_path:?}）: {e}"));
-        let mut writer = BufWriter::new(file);
+        let mut writer = BufWriter::new(fs::File::create(&option_file_path)?);
         for (key, value) in config {
-            writeln!(writer, "{key}:{value}")
-                .unwrap_or_else(|e| panic!("写入 options.txt 失败（{option_file_path:?}）: {e}"));
+            writeln!(writer, "{key}:{value}")?;
         }
-        writer
-            .flush()
-            .unwrap_or_else(|e| panic!("刷写 options.txt 失败（{option_file_path:?}）: {e}"));
+        writer.flush()
     }
 }
 
@@ -382,14 +287,54 @@ fn upsert(dict: &mut Vec<(String, String)>, key: String, value: String) {
     }
 }
 
-/// 区间正则（源：GeneratedRegex RangePattern，逐字）：
-/// `^\s*-?\d+(?:\.\d+)?\s*[-–]\s*-?\d+(?:\.\d+)?\s*$`（`[-–]` 含连字符与 en-dash）
-fn range_pattern() -> &'static Regex {
-    static RANGE_PATTERN: OnceLock<Regex> = OnceLock::new();
-    RANGE_PATTERN.get_or_init(|| {
-        Regex::new(r"^\s*-?\d+(?:\.\d+)?\s*[-–]\s*-?\d+(?:\.\d+)?\s*$")
-            .expect("RangePattern 正则编译失败")
-    })
+/// 离线版本号比较（语义同后端 `services/options.rs`）：introduced 为空 → 可用；
+/// 任一侧解析失败 → 可用；否则逐段比较（缺段补 0），当前版本 >= 引入版本 → 可用。
+fn is_available_in_version(introduced: &str, game_version: &str) -> bool {
+    if introduced.trim().is_empty() {
+        return true;
+    }
+    let Some(introduced) = parse_version(introduced) else {
+        return true;
+    };
+    let Some(current) = parse_version(game_version) else {
+        return true;
+    };
+    current >= introduced
+}
+
+/// 解析 `1.20.1` → [1, 20, 1]；非数字段（如快照名）→ None
+fn parse_version(v: &str) -> Option<Vec<u32>> {
+    let mut parts = Vec::new();
+    for seg in v.trim().split('.') {
+        parts.push(seg.trim().parse::<u32>().ok()?);
+    }
+    Some(parts)
+}
+
+/// 当前值是否为 JSON 数组形态（如 options.txt 的 `resourcePacks:["vanilla","foo.zip"]`）
+/// → 前端按列表（可增删 chips）展示。
+fn looks_like_list(value: &str) -> bool {
+    let trimmed = value.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return false;
+    }
+    matches!(
+        serde_json::from_str::<serde_json::Value>(trimmed),
+        Ok(serde_json::Value::Array(_))
+    )
+}
+
+/// 区间形态（语义同后端 `looks_like_range`：`数字 [-–] 数字`）
+fn looks_like_range(value: &str) -> bool {
+    for sep in ['–', '-'] {
+        if let Some((a, b)) = value.trim().split_once(sep)
+            && a.trim().parse::<f64>().is_ok()
+            && b.trim().parse::<f64>().is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl OptionsProviderApi for OptionsProvider {
@@ -401,24 +346,32 @@ impl OptionsProviderApi for OptionsProvider {
     }
 
     /// 设置选项值（源：SetOption(string name, string value)）：
-    /// 版本不可用 → 源抛 InvalidOperationException（消息逐字保留）→ panic!；
+    /// 选项不存在或当前版本不可用 → `Error::Params`（源 InvalidOperationException，
+    /// 消息文本逐字保留）；写盘失败 → `Error::Params`。
     /// 写入顺序：加载现有配置（有序）→ upsert 新值 → 整体写回
-    fn set_option(&self, name: &str, value: &str) {
+    fn set_option(&self, name: &str, value: &str) -> Result<(), Error> {
         if !self.is_option_available_in_version(name) {
-            panic!(
-                "Option '{name}' is not available in version '{}'.",
-                self.version
-            );
+            return Err(Error::Params {
+                message: format!(
+                    "Option '{name}' is not available in version '{}'.",
+                    self.version
+                ),
+                source: None,
+            });
         }
 
         let mut config = self.load_internal();
         upsert(&mut config, name.to_string(), value.to_string());
-        self.save_internal(&config);
+        let option_file_path = self.get_option_file_path();
+        self.save_internal(&config).map_err(|e| Error::Params {
+            message: format!("写入 options.txt 失败（{option_file_path:?}）: {e}"),
+            source: None,
+        })
     }
 
     /// 设置选项值（源：SetOption(GameOption option) 重载，改名 set_option_from）
-    fn set_option_from(&self, option: &GameOption) {
-        self.set_option(&option.option_name, &option.option_value);
+    fn set_option_from(&self, option: &GameOption) -> Result<(), Error> {
+        self.set_option(&option.option_name, &option.option_value)
     }
 
     /// 获取指定选项的当前值（源：GetCurrentValue）：不存在 → 空串（源 string.Empty）
@@ -529,5 +482,94 @@ impl OptionsProviderApi for OptionsProvider {
         }
 
         DEFAULT_DESCRIPTION.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPTIONS_JSON: &str = r#"[
+        {"name":"resourcePacks","defaultValue":"[]","validValues":"","introducedVersion":"","introducedVersionRaw":"","category":""},
+        {"name":"fov","defaultValue":"70","validValues":"30-110","introducedVersion":"1.13","introducedVersionRaw":"1.13","category":""},
+        {"name":"toggle","defaultValue":"off","validValues":"true,false","introducedVersion":"","introducedVersionRaw":"","category":""}
+    ]"#;
+    const DESCRIPTIONS_JSON: &str = r#"{"en-US":{"fov":"Field of View"}}"#;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("qomicex-options-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn provider(root: &Path, version_dir: &str, game_version: &str) -> OptionsProvider {
+        OptionsProvider::from_json(
+            OPTIONS_JSON,
+            DESCRIPTIONS_JSON,
+            root.to_string_lossy().into_owned(),
+            version_dir.to_string(),
+            game_version.to_string(),
+            true,
+        )
+    }
+
+    #[test]
+    fn instance_dir_and_game_version_are_separate() {
+        let root = temp_root("split");
+        let version_dir = "1.20.1-Forge-47.1.0";
+        let instance_root = root.join("versions").join(version_dir);
+        fs::create_dir_all(&instance_root).unwrap();
+        fs::write(
+            instance_root.join("options.txt"),
+            "resourcePacks:[\"a\",\"b\"]\n",
+        )
+        .unwrap();
+
+        let options = provider(&root, version_dir, "1.20.1");
+        options.set_option("toggle", "on").unwrap();
+
+        let written = fs::read_to_string(instance_root.join("options.txt")).unwrap();
+        assert!(written.contains("toggle:on"), "{written}");
+        assert!(!root.join("options.txt").exists());
+        assert!(!root.join("versions").join("1.20.1").exists());
+
+        assert_eq!(
+            options.get_definition("resourcePacks").unwrap().value_kind,
+            "List"
+        );
+        assert!(
+            options
+                .get_definition("fov")
+                .unwrap()
+                .is_available_in_current_version
+        );
+        assert!(
+            !provider(&root, version_dir, "1.8")
+                .get_definition("fov")
+                .unwrap()
+                .is_available_in_current_version
+        );
+        assert_eq!(options.get_description("fov"), "Field of View");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_option_rejects_unknown_option_and_reports_write_failure() {
+        let root = temp_root("errors");
+        let options = provider(&root, "missing-dir", "1.20.1");
+
+        let message = options.set_option("nope", "x").unwrap_err().to_string();
+        assert!(
+            message.contains("Option 'nope' is not available in version '1.20.1'"),
+            "{message}"
+        );
+
+        let message = options.set_option("toggle", "on").unwrap_err().to_string();
+        assert!(message.contains("写入 options.txt 失败"), "{message}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

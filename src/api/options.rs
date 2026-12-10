@@ -7,9 +7,9 @@
 //!
 //! 方法映射表：
 //! - `GameOptionsSnapshot Load()` → `load(&self) -> GameOptionsSnapshot`
-//! - `void SetOption(string name, string value)` → `set_option(&self, name: &str, value: &str)`
+//! - `void SetOption(string name, string value)` → `set_option(&self, name: &str, value: &str) -> Result<(), Error>`
 //! - `void SetOption(GameOption option)`（重载 → 改名 `set_option_from`，见日志重命名决策）
-//!   → `set_option_from(&self, option: &GameOption)`
+//!   → `set_option_from(&self, option: &GameOption) -> Result<(), Error>`
 //! - `string GetCurrentValue(string name)` → `get_current_value(&self, name: &str) -> String`
 //! - `string GetOption(string optionName)` → `get_option(&self, option_name: &str) -> String`
 //! - `List<OptionDefinition> GetDefinitions()` → `get_definitions(&self) -> Vec<OptionDefinition>`
@@ -31,6 +31,7 @@
 //!   映射表 models 段未登记 → ⚠️ UNMAPPED，按命名约定建议 `crate::models::local::*`
 //!   （建议路径，未定案，登记时确认）。
 
+use crate::error::Error;
 use crate::models::local::{
     GameOption, GameOptionsSnapshot, MinecraftOption, OptionDefinition, OptionViewItem,
 };
@@ -42,11 +43,12 @@ pub trait OptionsProvider: Send + Sync {
     /// 加载选项快照（源：Load，同步方法）
     fn load(&self) -> GameOptionsSnapshot;
 
-    /// 按名称设置选项值（源：SetOption(string name, string value)，同步方法）
-    fn set_option(&self, name: &str, value: &str);
+    /// 按名称设置选项值（源：SetOption(string name, string value)，同步方法）：
+    /// 选项不存在或当前版本不可用、写盘失败 → `Err(Error::Params)`（不再 panic）
+    fn set_option(&self, name: &str, value: &str) -> Result<(), Error>;
 
     /// 按 GameOption 条目设置选项（源：SetOption(GameOption option) 重载，改名 `set_option_from`）
-    fn set_option_from(&self, option: &GameOption);
+    fn set_option_from(&self, option: &GameOption) -> Result<(), Error>;
 
     /// 获取指定选项的当前值（源：GetCurrentValue，同步方法）
     fn get_current_value(&self, name: &str) -> String;
