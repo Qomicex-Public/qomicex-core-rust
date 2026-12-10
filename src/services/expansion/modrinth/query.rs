@@ -94,26 +94,59 @@ impl ModrinthBase {
 
     /// 带磁盘缓存的 GET：`{cache_dir}/modrinth/{cache_key}.json` 未过期时直接读文件。
     ///
-    /// 写缓存失败只告警，不影响返回值；请求失败不写缓存。
-    async fn cached_get(&self, cache_key: &str, url: &str) -> Result<String, Error> {
+    /// 返回 `(响应文本, 是否来自缓存)`。写缓存失败只告警，不影响返回值；
+    /// 请求失败不写缓存。解析与「缓存损坏视为未命中」由调用方负责。
+    async fn cached_get(&self, cache_key: &str, url: &str) -> Result<(String, bool), Error> {
         let Some(cache_dir) = &self.cache_dir else {
-            return self.get_data(url).await;
+            return Ok((self.get_data(url).await?, false));
         };
         let path = cache_dir.join("modrinth").join(format!("{cache_key}.json"));
         if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified())
             && modified.elapsed().is_ok_and(|age| age < self.cache_ttl)
             && let Ok(body) = std::fs::read_to_string(&path)
         {
-            return Ok(body);
+            return Ok((body, true));
         }
+        Ok((self.fetch_and_cache(cache_key, url).await?, false))
+    }
 
+    /// 请求网络并原子写缓存：先写 `<key>.json.tmp` 再 `rename` 覆盖目标，
+    /// 避免进程中断留下截断 JSON。写失败只告警并清理临时文件。
+    async fn fetch_and_cache(&self, cache_key: &str, url: &str) -> Result<String, Error> {
         let body = self.get_data(url).await?;
-        let written = std::fs::create_dir_all(cache_dir.join("modrinth"))
-            .and_then(|()| std::fs::write(&path, &body));
-        if let Err(e) = written {
-            eprintln!("Modrinth 缓存写入失败（{}）：{e}", path.display());
+        if let Some(cache_dir) = &self.cache_dir {
+            let dir = cache_dir.join("modrinth");
+            let path = dir.join(format!("{cache_key}.json"));
+            let mut tmp_name = path.clone().into_os_string();
+            tmp_name.push(".tmp");
+            let tmp_path = PathBuf::from(tmp_name);
+            let written = std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&tmp_path, &body))
+                .and_then(|()| std::fs::rename(&tmp_path, &path));
+            if let Err(e) = written {
+                eprintln!("Modrinth 缓存写入失败（{}）：{e}", path.display());
+                let _ = std::fs::remove_file(&tmp_path);
+            }
         }
         Ok(body)
+    }
+
+    /// 取 JSON 并反序列化；解析缓存内容失败时视为未命中，回源重取并重写缓存，
+    /// 此时网络失败才返回网络错误。
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        cache_key: &str,
+        url: &str,
+    ) -> Result<T, Error> {
+        let (body, from_cache) = self.cached_get(cache_key, url).await?;
+        match serde_json::from_str(&body) {
+            Ok(value) => Ok(value),
+            Err(_) if from_cache => {
+                let body = self.fetch_and_cache(cache_key, url).await?;
+                serde_json::from_str(&body).map_err(json_err)
+            }
+            Err(e) => Err(json_err(e)),
+        }
     }
 
     /// GET 请求并返回响应体文本（源：`GetDataAsync`）。
@@ -203,13 +236,12 @@ impl ModrinthBase {
             });
         }
 
-        let body = self
-            .cached_get(
+        let list: Option<Vec<ModrinthTag>> = self
+            .get_json(
                 &format!("tags-{tag_type}"),
                 &format!("{}v2/tag/{}", self.base_url, tag_type),
             )
             .await?;
-        let list: Option<Vec<ModrinthTag>> = serde_json::from_str(&body).map_err(json_err)?;
         Ok(list.unwrap_or_default())
     }
 }
@@ -504,13 +536,12 @@ impl ModrinthSource for ModrinthBase {
     /// `ModrinthTag(name, icon: null, description: null)`（源
     /// `new ModrinthTag(t, null, null)`）；null → 空列表（源 `?? []`）。
     async fn get_project_types(&self) -> Result<Vec<ModrinthTag>, Error> {
-        let body = self
-            .cached_get(
+        let string_tags: Option<Vec<String>> = self
+            .get_json(
                 "project-types",
                 &format!("{}v2/tag/project_type", self.base_url),
             )
             .await?;
-        let string_tags: Option<Vec<String>> = serde_json::from_str(&body).map_err(json_err)?;
         Ok(string_tags
             .unwrap_or_default()
             .into_iter()
@@ -673,6 +704,29 @@ mod tests {
         assert_eq!(loaders.len(), 1);
         assert_eq!(loaders[0].name, "fabric");
         assert_eq!(loaders[0].supported_project_types, ["mod", "modpack"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_fresh_cache_falls_back_to_network_and_keeps_file() {
+        let dir = temp_cache_dir("corrupt");
+        let tags_dir = dir.join("modrinth");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        let cache_file = tags_dir.join("tags-loader.json");
+        std::fs::write(&cache_file, "{ not json").unwrap();
+
+        let base = ModrinthBase::new(
+            reqwest::Client::new(),
+            Some("http://127.0.0.1:1/".to_string()),
+        )
+        .with_cache(Some(dir.clone()), Duration::from_secs(300));
+        let err = base.get_loaders().await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::Http { message, .. } if message.starts_with("HTTP 请求失败")),
+            "预期回源后的网络错误，实际：{err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&cache_file).unwrap(), "{ not json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
