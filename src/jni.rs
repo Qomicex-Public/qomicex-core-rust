@@ -44,7 +44,7 @@ use crate::services::expansion::curseforge::query::CurseForgeBase;
 use crate::services::expansion::ftb::query::FtbBase;
 use crate::services::expansion::modrinth::query::ModrinthBase;
 use crate::services::local::factory::DefaultLocalResourcesFactory;
-use crate::util::loader_detect;
+use crate::services::version::loader_detect;
 
 /// JNI 侧自建 client 也走统一 `NetworkConfig`（proxy/TLS/connect/read timeout），
 /// 避免 Android 端请求停滞时无限挂起。
@@ -177,7 +177,7 @@ fn resolve_game_version(
     id.to_string()
 }
 
-/// 加载器检测（委托 `util::loader_detect` 的共享实现）。
+/// 加载器检测（委托 `services::version::loader_detect` 的共享实现）。
 fn detect_loaders(root: &Value) -> Vec<(String, String)> {
     loader_detect::detect_loaders_from_json(root)
         .into_iter()
