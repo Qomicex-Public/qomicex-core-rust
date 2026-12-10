@@ -151,6 +151,30 @@ impl GameCore {
         self.options.as_deref()
     }
 
+    /// 按实例创建选项提供方（无 C# 源对应：options.json / descriptions.json 由启动器
+    /// `include_str!` 内嵌，此处直接接收 JSON 文本）。`version_dir` 决定 options.txt 路径
+    /// （`versions/{version_dir}/`），`game_version` 决定选项可用性。
+    pub fn create_options(
+        &self,
+        options_json: &str,
+        descriptions_json: &str,
+        game_dir: &str,
+        version_dir: &str,
+        game_version: &str,
+        version_specific: bool,
+    ) -> Box<dyn OptionsProvider + Send + Sync> {
+        Box::new(
+            crate::services::options::options_txt::OptionsProvider::from_json(
+                options_json,
+                descriptions_json,
+                game_dir.to_string(),
+                version_dir.to_string(),
+                game_version.to_string(),
+                version_specific,
+            ),
+        )
+    }
+
     /// 服务器管理器（源：`ServerManager` 属性，可空）
     pub fn server(&self) -> Option<&(dyn ServerManager + Send + Sync)> {
         self.server.as_deref()

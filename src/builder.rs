@@ -63,7 +63,7 @@ use crate::services::version::version_management::VersionManagementService;
 ///   （⚠️ 同上未接入：VersionManifestCache 内部为常量 CACHE_DURATION=300s，接入需调整
 ///   VersionManagementService 签名，见翻译日志 p59）
 /// - `DownloadMirror = Official` / `AuthMode = Offline` → 同名字段
-/// - 三个可空路径字段 → `Option<String>`
+/// - 两个可空路径字段 → `Option<String>`（`MinecraftManifestPath` 已移除，见 build()）
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoreOptions {
     /// 启动器名称（源：`LauncherName`）
@@ -90,8 +90,6 @@ pub struct CoreOptions {
     pub options_json_path: Option<String>,
     /// descriptions.json 路径（源：`DescriptionsJsonPath`，可空）
     pub descriptions_json_path: Option<String>,
-    /// 版本清单 JSON 文件路径（源：`MinecraftManifestPath`，可空）
-    pub minecraft_manifest_path: Option<String>,
     /// 图标缓存目录（源无对应；Rust 新增：mod 图标 per-jar 内容哈希磁盘缓存）
     pub icon_cache_dir: Option<String>,
     /// 可选代理 URL（`http://` / `https://` / `socks5://`），`None` = 不走代理。
@@ -123,7 +121,6 @@ impl Default for CoreOptions {
             auth_options: AuthOptions::default(),
             options_json_path: None,
             descriptions_json_path: None,
-            minecraft_manifest_path: None,
             icon_cache_dir: None,
             proxy_url: None,
             no_proxy: false,
@@ -448,25 +445,15 @@ impl GameCoreBuilder {
 
         // 源：if (OptionsJsonPath is not null && DescriptionsJsonPath is not null
         //          && MinecraftManifestPath is not null)
-        //      {
-        //          var manifest = File.ReadAllText(MinecraftManifestPath);
         //          _optionsProvider ??= new OptionsProvider(OptionsJsonPath, DescriptionsJsonPath,
         //              manifest, GameRoot, string.Empty, false);
-        //      }
-        // 注意：File.ReadAllText 在 if 内、??= 外 → 即使已注入 optionsProvider，只要三路径
-        // 齐备仍会读文件（读取失败源抛 IOException）→ Rust 逐字保留该行为（失败 panic!，
-        // 同 options_txt.rs 源异常 ↔ panic! 先例）
+        // ⚠️ 差异：版本可用性改为离线版本号比较，`MinecraftManifestPath` 字段已移除，
+        // 分支条件只剩两个路径（原 `File.ReadAllText` 读清单随之消失）。
+        // 注意条件在 `??=` 之外：即使已注入 optionsProvider，只要两路径齐备仍会读文件
+        // （读取失败源抛 IOException，Rust 为 panic!，同 options_txt.rs 先例）
         let options_provider = if self.options.options_json_path.is_some()
             && self.options.descriptions_json_path.is_some()
-            && self.options.minecraft_manifest_path.is_some()
         {
-            let minecraft_manifest_path = self
-                .options
-                .minecraft_manifest_path
-                .as_deref()
-                .expect("三路径齐备分支必然存在 minecraft_manifest_path");
-            let manifest = std::fs::read_to_string(minecraft_manifest_path)
-                .unwrap_or_else(|e| panic!("读取版本清单失败（{minecraft_manifest_path}）: {e}"));
             match &self.options_provider {
                 Some(provider) => Some(provider.clone()),
                 None => Some(
@@ -479,7 +466,6 @@ impl GameCoreBuilder {
                             .descriptions_json_path
                             .as_deref()
                             .unwrap_or_default(),
-                        &manifest,
                         self.options.game_root.clone(),
                         String::new(),
                         false,
