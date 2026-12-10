@@ -12,6 +12,7 @@ use crate::error::Error;
 use crate::models::expansion::local::{
     DataPackInfo, LevelDatSettings, ModInfo, ResourcePackInfo, SaveInfo, ScreenshotInfo, ShaderInfo,
 };
+use crate::models::local::LevelInfo;
 use async_trait::async_trait;
 
 // 方法映射表：
@@ -181,6 +182,15 @@ pub trait SavesManager: Send + Sync {
     /// 从 `level.dat_old` 恢复存档设置（备份当前 level.dat 后覆盖）。
     /// `level.dat_old` 缺失 → Err。
     fn restore_level_dat_from_old(&self, save_directory: &str) -> Result<(), Error>;
+
+    /// 读取存档 `level.dat` 的世界名称与种子（只读，不做写入）。
+    /// 文件缺失 / 解压 / 解析失败 → None。
+    fn read_level_info(&self, save_directory: &str) -> Option<LevelInfo>;
+
+    /// 复制存档目录（新建目标，不覆盖、不合并）。
+    /// 目标已存在（含文件、目录、链接）→ Err；源缺失 / 非目录 → Err；
+    /// 复制中途失败会删除本次新建的目标目录。
+    fn copy_save(&self, source_directory: &str, dest_directory: &str) -> Result<(), Error>;
 }
 
 /// 资源包管理器（源：concrete class `Resourcepack`，Services/Expansion/Local/Resourcepacks.cs）。

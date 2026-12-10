@@ -34,6 +34,7 @@ use super::level_dat;
 use crate::api::local::SavesManager;
 use crate::error::Error;
 use crate::models::expansion::local::{LevelDatSettings, SaveInfo};
+use crate::models::local::LevelInfo;
 use crate::util::nbt_full::{NbtError, NbtValue, read as nbt_read, write_gzip as nbt_write_gzip};
 
 /// 存档管理器（源：concrete class `Saves`，Services/Expansion/Local/Saves.cs）
@@ -222,6 +223,21 @@ impl SavesManager for Saves {
     fn restore_level_dat_from_old(&self, save_directory: &str) -> Result<(), Error> {
         level_dat::restore_from_old(Path::new(save_directory))
     }
+
+    /// 读取存档 level.dat 的世界名称与种子（只读）
+    fn read_level_info(&self, save_directory: &str) -> Option<LevelInfo> {
+        level_dat::read_level_info(&Path::new(save_directory).join("level.dat"))
+    }
+
+    /// 复制存档目录（不覆盖、不合并；失败时删除本次新建的目标目录）
+    fn copy_save(&self, source_directory: &str, dest_directory: &str) -> Result<(), Error> {
+        copy_save(Path::new(source_directory), Path::new(dest_directory)).map_err(|e| {
+            Error::Params {
+                message: format!("复制存档失败: {e}"),
+                source: Some(Box::new(e)),
+            }
+        })
+    }
 }
 
 // ===== 存档信息读取（源 #region 存档信息读取）=====
@@ -350,7 +366,7 @@ fn write_level_name(save_directory: &Path, new_name: &str) -> Result<(), NbtErro
 ///
 /// 源树内出现符号链接或 Windows junction / mount point → `InvalidInput`：
 /// 跟随链接会复制到存档外，也可能形成递归循环，因此不跟随、不复制。
-pub fn copy_save(source_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_save(source_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
     if dest_dir.symlink_metadata().is_ok() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -550,6 +566,29 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(!dest.exists(), "源缺失时不应留下目标目录");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 契约入口把 io 错误映射为 `Error`（不 panic），后端端点据此返回结构化错误。
+    #[test]
+    fn saves_manager_copy_save_maps_io_error() {
+        let root = temp_root("trait-err");
+        let src = root.join("World");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("level.dat"), b"level").unwrap();
+        let dest = root.join("Copy");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let manager = Saves::new(
+            reqwest::Client::new(),
+            root.to_string_lossy().into_owned(),
+            "1.20.1".to_string(),
+            false,
+            String::new(),
+        );
+        let result = manager.copy_save(src.to_str().unwrap(), dest.to_str().unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(matches!(result, Err(Error::Params { .. })));
     }
 
     /// 复制中途失败必须回滚本次新建的目录，且源目录保持原样。

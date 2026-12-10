@@ -629,7 +629,7 @@ pub(crate) fn main_jar_relative_path(version_dir_name: &str) -> String {
 mod tests {
     use super::*;
     use crate::services::installers::installer::InstallerBase;
-    use crate::services::launch::process::split_command_line;
+    use crate::util::command_line::split_command_line;
 
     fn base_with(game_dir: &str) -> ForgeInstallerBase {
         ForgeInstallerBase {

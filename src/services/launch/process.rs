@@ -667,69 +667,6 @@ where
     }
 }
 
-/// 将 .NET 命令行参数字符串切分为参数数组。
-/// 源 `ProcessStartInfo.Arguments` 为整串，由 CRT（Windows）/.NET（Unix）按
-/// "空白分隔 + 双引号分组（引号不保留）"规则解析；Rust Command 接收参数数组。
-/// 该字符串由 NormalizeArg 产出（含空格值加双引号），本切分覆盖其合法形态。
-/// ⚠️ 偏差：CommandLineToArgvW 的 `\"` 转义、`""` 空参数（被丢弃）未复刻（见日志 p34）。
-/// 命令行切分（对应 Windows CommandLineToArgvW 规则；源为
-/// `ProcessStartInfo.Arguments` 整串 + CommandLineToArgvW）：
-/// - 双引号切换引号状态；引号内空白不切分
-/// - 反斜杠转义：`\` + `"` 时偶数个 `\` → 半数 `\` + 引号开关；奇数个 `\` → 半数 `\` + 字面 `"`
-/// - `""` 空参数保留为空字符串项（any_content 标记）
-/// pub：launch 与 install（installer.rs::run_install_process 修复 windows java 处理器
-/// 整串单参问题）共用同一套切词，避免两处规则漂移；后端 `jvm_args` 也复用它。
-pub fn split_command_line(line: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut any_content = false;
-    let mut chars = line.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                let mut count = 1;
-                while chars.peek() == Some(&'\\') {
-                    chars.next();
-                    count += 1;
-                }
-                if chars.peek() == Some(&'"') {
-                    current.push_str(&"\\".repeat(count / 2));
-                    if count % 2 == 1 {
-                        current.push('"');
-                    } else {
-                        chars.next();
-                        in_quotes = !in_quotes;
-                    }
-                    any_content = true;
-                } else {
-                    current.push_str(&"\\".repeat(count));
-                    any_content = true;
-                }
-            }
-            '"' => {
-                in_quotes = !in_quotes;
-                any_content = true;
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if any_content {
-                    args.push(std::mem::take(&mut current));
-                    any_content = false;
-                }
-            }
-            c => {
-                current.push(c);
-                any_content = true;
-            }
-        }
-    }
-    if any_content {
-        args.push(current);
-    }
-    args
-}
-
 /// 源 catch 块：写入 `logs/launch-errors.log`（尽力而为，失败静默）。
 /// 记录格式 `[{UTC:O}] [LaunchExecutor] {ex}\n\n`；时间戳为秒级 UTC（近似，见 unix_to_utc_string）。
 fn log_launch_error(err: &Error) {
@@ -854,50 +791,6 @@ fn io_err(e: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn split_command_line_basic() {
-        assert_eq!(
-            split_command_line("-Xmx2G -jar game.jar"),
-            vec!["-Xmx2G", "-jar", "game.jar"]
-        );
-    }
-
-    #[test]
-    fn split_command_line_quoted_spaces() {
-        assert_eq!(
-            split_command_line(r#""C:\Program Files\Java\jdk-17\bin\java.exe" -jar x.jar"#),
-            vec![
-                r#"C:\Program Files\Java\jdk-17\bin\java.exe"#,
-                "-jar",
-                "x.jar"
-            ]
-        );
-    }
-
-    #[test]
-    fn split_command_line_backslash_quote_escape() {
-        // 奇数个反斜杠 + 引号 → 字面引号（不切换状态）
-        assert_eq!(split_command_line(r#"a\""#), vec![r#"a""#]);
-        // 偶数个反斜杠 + 引号 → 半数反斜杠 + 引号开关
-        assert_eq!(split_command_line(r#"a\\"b c""#), vec!["a\\b c"]);
-    }
-
-    #[test]
-    fn split_command_line_empty_args() {
-        assert_eq!(split_command_line(r#""""#), vec![""]);
-        assert_eq!(split_command_line(r#"a "" b"#), vec!["a", "", "b"]);
-    }
-
-    #[test]
-    fn split_command_line_whitespace_and_tabs() {
-        assert!(split_command_line("").is_empty());
-        assert!(split_command_line("   \t  ").is_empty());
-        assert_eq!(split_command_line("a\tb  c"), vec!["a", "b", "c"]);
-        assert_eq!(split_command_line("\"a b\"\tc"), vec!["a b", "c"]);
-        // 引号内的 tab 不切分
-        assert_eq!(split_command_line("\"a\tb\" c"), vec!["a\tb", "c"]);
-    }
 
     #[test]
     fn utc_timestamp_has_millis() {

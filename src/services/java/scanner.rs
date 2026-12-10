@@ -1064,7 +1064,7 @@ fn get_normalized_major_version(version: &str) -> i32 {
 /// 符号链接/包装脚本先 canonicalize 到真实可执行文件，再据其定位 JAVA_HOME。
 /// 读不到 `release`、缺 `JAVA_VERSION=` 或版本非法 → None；
 /// 内部哨兵值 `-1` 不当作成功结果暴露。
-pub fn java_major_from_path(java_path: &Path) -> Option<i32> {
+pub(crate) fn java_major_from_path(java_path: &Path) -> Option<i32> {
     let resolved = std::fs::canonicalize(java_path).unwrap_or_else(|_| java_path.to_path_buf());
     let home = resolved.parent()?.parent()?;
     let release = std::fs::read_to_string(home.join("release")).ok()?;

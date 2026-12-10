@@ -44,6 +44,10 @@ pub trait JavaProvider: Send + Sync {
     /// 校验 Java 与版本元数据是否匹配（源：`Check`，同步 bool 方法）。
     fn check(&self, java: &JavaResult, metadata: &CompleteVersionMetadata) -> bool;
 
+    /// 从 java 可执行文件路径读大版本（读同级 `release` 的 `JAVA_VERSION`）。
+    /// 符号链接/包装脚本先 canonicalize；非法或缺失 → None。
+    fn java_major_from_path(&self, java_path: &std::path::Path) -> Option<i32>;
+
     /// 获取指定大版本/平台/架构/类型的 Java 包下载列表（源：`GetPackages`）。
     ///
     /// C# 参数 `source` 有默认值 `JavaDownloadSource.Adoptium`，Rust 无默认参数，

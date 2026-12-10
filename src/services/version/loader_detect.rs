@@ -41,7 +41,7 @@ fn push_unique(types: &mut Vec<ModloaderInfo>, r#type: ModloaderType, version: S
 }
 
 /// 从已展开的 libraries / arguments.game 判定加载器。
-pub fn detect_loaders(
+pub(crate) fn detect_loaders(
     library_names: &[String],
     main_class: &str,
     id: &str,
@@ -221,7 +221,7 @@ pub fn detect_loaders(
 }
 
 /// 直接从版本 JSON 判定加载器。
-pub fn detect_loaders_from_json(root: &Value) -> Vec<ModloaderInfo> {
+pub(crate) fn detect_loaders_from_json(root: &Value) -> Vec<ModloaderInfo> {
     let library_names: Vec<String> = root
         .get("libraries")
         .and_then(|v| v.as_array())

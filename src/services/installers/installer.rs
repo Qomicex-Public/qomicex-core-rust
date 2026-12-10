@@ -26,6 +26,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::Error;
 use crate::net::NetworkConfig;
+use crate::util::command_line::split_command_line;
 use crate::util::lib_helper;
 
 /// 安装器接口（源：`IInstaller` 接口，IInstaller.cs）。
@@ -434,7 +435,7 @@ impl InstallerBase {
     /// 整个字符串当作**单个字面参数**（不做命令行切词）传给 java → java 把
     /// `-cp "…classpath…" main …` 判为 `Unrecognized option` → `Could not create the
     /// Java Virtual Machine` → 退出码 1（binarypatcher/installertools 等 java 处理器全失败）。
-    /// 修复：Windows 下对非 cmd 程序（java 等）复用 `launch::process::split_command_line`
+    /// 修复：Windows 下对非 cmd 程序（java 等）复用 `util::command_line::split_command_line`
     /// （CommandLineToArgvW 规则，launch 路径已用）切词，逐参数 `.arg()`。
     pub(crate) fn run_install_process(arguments: &str, program: Option<&str>) -> i32 {
         let program = match program {
@@ -452,7 +453,7 @@ impl InstallerBase {
                 _command.arg("/c").arg(arguments);
             } else {
                 // java 等非 cmd 程序：按 Windows 命令行规则切词、逐参数传递（对齐 C#）
-                for token in crate::services::launch::process::split_command_line(arguments) {
+                for token in split_command_line(arguments) {
                     _command.arg(token);
                 }
             }
@@ -464,7 +465,7 @@ impl InstallerBase {
             } else {
                 // Java processors receive the same argv semantics as Windows; do not pass
                 // the complete command line as one literal argument.
-                for token in crate::services::launch::process::split_command_line(arguments) {
+                for token in split_command_line(arguments) {
                     _command.arg(token);
                 }
             }
