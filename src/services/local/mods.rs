@@ -203,7 +203,8 @@ struct CachedModMeta {
 /// FFAPI 声明的 `fabric` / `fabric-api` 别名匹配不上，必须失效重扫。
 /// v7：多条目 `mcmod.info` / `[[mods]]` 的其余 modId 并入 providesIds，旧缓存缺这些 id。
 /// v8：支持 `modList` 包装的 mcmod.info（GTNH gtnhlib 等），v7 缓存这些 jar 的 mod_id 为空。
-const MOD_META_CACHE_VERSION: u32 = 8;
+/// v9：mcmod.info 容忍裸控制字符、注解依赖截断 `\u{1}`、复合 modId 按 `|` 拆别名。
+const MOD_META_CACHE_VERSION: u32 = 9;
 
 /// jar 的文件身份：创建时间与最后写时间（均为纳秒精度）的组合哈希。
 ///
@@ -849,8 +850,19 @@ fn parse_metadata(file_bytes: &[u8], info: &mut ModInfo, side: LoaderSide) {
 /// 所有 Fabric 模组的 `fabric-api` 依赖误报成缺失（issue #373）。
 ///
 /// 自身 id 必须排除：否则前端会把「自己提供自己」当成依赖已满足。
+///
+/// 复合 modId（BaublesExpanded 的 `Baubles|Expanded`）按 `|` 拆段并入别名，主 id 保持原样；
+/// 依赖 id 里的 `|` 不做拆分——`tc4tweaks|api|infusionrecipelib` 是一个整体 id。
 fn finalize_provides_ids(info: &mut ModInfo) {
     let self_id = info.mod_id.trim();
+    if self_id.contains('|') {
+        for part in self_id.split('|') {
+            let part = part.trim();
+            if !part.is_empty() {
+                info.provides_ids.push(part.to_string());
+            }
+        }
+    }
     let mut kept: Vec<String> = Vec::new();
     for id in info.provides_ids.drain(..) {
         let id = id.trim();
@@ -1440,7 +1452,11 @@ fn parse_mcmod_json<R: Read + Seek>(
     content: &str,
     info: &mut ModInfo,
 ) {
-    let Ok(value) = serde_json::from_str::<Value>(content) else {
+    // 同 fabric.mod.json：部分 jar（chisel-2.17.34-GTNH 等）的 credits 含裸换行，
+    // 严格解析失败后仅在字符串内转义控制字符重试一次。
+    let parsed = serde_json::from_str::<Value>(content)
+        .or_else(|_| serde_json::from_str::<Value>(&escape_control_chars_in_strings(content)));
+    let Ok(value) = parsed else {
         return;
     };
     let entries: &[Value] = match &value {
@@ -1557,8 +1573,10 @@ fn scan_legacy_forge_annotation_deps<R: Read + Seek>(
             while let Some(pos) = text[from..].find(marker) {
                 let start = from + pos + marker.len();
                 let tail = &text[start..];
+                // 注解串常见 `required-after:ic2\u{1}forestry\u{1}`：任意控制字符都视为
+                // 声明结束，`;` 是老格式分隔符
                 let end = tail
-                    .find(|c: char| c == ';' || c == '\u{0}')
+                    .find(|c: char| c == ';' || c < '\u{20}')
                     .unwrap_or(tail.len());
                 if let Some(dep) = parse_legacy_dep_spec(tail[..end].trim()) {
                     if !deps
@@ -1581,7 +1599,7 @@ fn scan_legacy_forge_annotation_deps<R: Read + Seek>(
 /// 解析 `modid` / `modid@<version-range>`（Forge 注解依赖声明格式；
 /// 空声明 / 空白 modid → None）。`*` 视为「无版本约束」→ 空串。
 fn parse_legacy_dep_spec(spec: &str) -> Option<ModDependencyInfo> {
-    let spec = spec.trim();
+    let spec = spec.trim_matches(|c: char| c < '\u{20}').trim();
     if spec.is_empty() {
         return None;
     }
@@ -3322,6 +3340,56 @@ version="1.0"
         let mut info = empty_info();
         parse_mcmod_json(&mut dummy_archive(), json, &mut info);
         assert_eq!(info.mod_id, "single");
+    }
+
+    #[test]
+    fn legacy_mcmod_tolerates_bare_newline_in_strings() {
+        // chisel-2.17.34-GTNH 等 7 个 jar 的 credits 含裸换行
+        let json = "[{\"modid\":\"chisel\",\"name\":\"Chisel\",\"credits\":\"first\nsecond\"}]";
+        let mut info = empty_info();
+        parse_mcmod_json(&mut dummy_archive(), json, &mut info);
+        assert_eq!(info.mod_id, "chisel");
+        assert_eq!(info.name, "Chisel");
+    }
+
+    #[test]
+    fn legacy_annotation_dep_stops_at_control_char() {
+        // 注解串 `required-after:ic2\u{1}forestry\u{1}`：\u{1} 是分隔符，不能带进 id
+        let mut info = empty_info();
+        let jar = test_jar_with_entries(&[
+            ("mcmod.info", r#"[{"modid":"m","name":"M"}]"#),
+            ("com/x/Mod.class", "x required-after:ic2\u{1}forestry\u{1}"),
+        ]);
+        let mut archive = ZipArchive::new(Cursor::new(jar)).unwrap();
+        let mcmod = read_zip_entry(&mut archive, "mcmod.info")
+            .ok()
+            .flatten()
+            .unwrap();
+        parse_mcmod_json(&mut archive, &mcmod, &mut info);
+        let ids: Vec<&str> = info
+            .dependencies
+            .iter()
+            .map(|d| d.mod_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["ic2"], "{ids:?}");
+    }
+
+    #[test]
+    fn legacy_dep_spec_trims_trailing_control_chars() {
+        let dep = parse_legacy_dep_spec("ic2\u{1}").unwrap();
+        assert_eq!(dep.mod_id, "ic2");
+    }
+
+    #[test]
+    fn compound_mod_id_pipes_become_provides_ids() {
+        // BaublesExpanded 的 modid 是 `Baubles|Expanded`，依赖用的是 `baubles`
+        let json = r#"[{"modid":"Baubles|Expanded","name":"Baubles Expanded"}]"#;
+        let mut info = empty_info();
+        parse_mcmod_json(&mut dummy_archive(), json, &mut info);
+        finalize_provides_ids(&mut info);
+        assert_eq!(info.mod_id, "Baubles|Expanded");
+        let provided: Vec<&str> = info.provides_ids.iter().map(|s| s.as_str()).collect();
+        assert_eq!(provided, vec!["Baubles", "Expanded"]);
     }
 
     #[test]
