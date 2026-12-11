@@ -202,7 +202,8 @@ struct CachedModMeta {
 /// v6：新增 `provides` 解析（issue #373）——旧缓存的 providesIds 只有嵌套 jar id，
 /// FFAPI 声明的 `fabric` / `fabric-api` 别名匹配不上，必须失效重扫。
 /// v7：多条目 `mcmod.info` / `[[mods]]` 的其余 modId 并入 providesIds，旧缓存缺这些 id。
-const MOD_META_CACHE_VERSION: u32 = 7;
+/// v8：支持 `modList` 包装的 mcmod.info（GTNH gtnhlib 等），v7 缓存这些 jar 的 mod_id 为空。
+const MOD_META_CACHE_VERSION: u32 = 8;
 
 /// jar 的文件身份：创建时间与最后写时间（均为纳秒精度）的组合哈希。
 ///
@@ -1425,8 +1426,9 @@ fn extract_forge_dependencies(
         .collect()
 }
 
-/// 解析 mcmod.info（源：`JsonNode.Parse(content)!.AsArray()`，`Count > 0` 取首元素对象）。
-/// JSON 无效 / 非数组 / 空数组 / 首元素非对象 → 元数据字段跳过（同源异常被吞或条件不成立）。
+/// 解析 mcmod.info：根为裸数组（源）：`Count > 0` 取首元素对象；`modList` 包装
+/// （`{"modListVersion":2,"modList":[...]}`，GTNH 的 gtnhlib / BaublesExpanded 等）与
+/// 单对象根同样支持。JSON 无效 / 结构不符 / 空数组 / 首元素非对象 → 元数据字段跳过。
 ///
 /// issue #165 后续（1.12.2 世代补全）：除源有的展示字段外，还补读
 /// `modid`、`useDependencyInformation=true` 时的 `requiredMods`（缺失即崩溃的硬依赖），
@@ -1438,13 +1440,22 @@ fn parse_mcmod_json<R: Read + Seek>(
     content: &str,
     info: &mut ModInfo,
 ) {
-    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(content) else {
+    let Ok(value) = serde_json::from_str::<Value>(content) else {
         return;
     };
-    if arr.is_empty() {
+    let entries: &[Value] = match &value {
+        Value::Array(arr) => arr,
+        Value::Object(obj) => match obj.get("modList") {
+            Some(Value::Array(arr)) => arr,
+            Some(_) => return,
+            None => std::slice::from_ref(&value),
+        },
+        _ => return,
+    };
+    if entries.is_empty() {
         return;
     }
-    let Some(Value::Object(first)) = arr.first() else {
+    let Some(Value::Object(first)) = entries.first() else {
         return;
     };
 
@@ -1457,7 +1468,7 @@ fn parse_mcmod_json<R: Read + Seek>(
 
     // 多条目 mcmod.info（GTNH 的 unimixins 打包了 gtnhmixins 等）：其余条目同样是本 jar
     // 提供的 id，只记主条目会把它们的依赖误报为缺失。
-    for entry in arr.iter().skip(1) {
+    for entry in entries.iter().skip(1) {
         if let Some(id) = entry
             .get("modid")
             .and_then(Value::as_str)
@@ -3268,6 +3279,66 @@ version="1.0"
         parse_mcmod_json(&mut dummy_archive(), json, &mut info);
         assert_eq!(info.mod_id, "unimixins");
         assert_eq!(info.provides_ids, vec!["gtnhmixins".to_string()]);
+    }
+
+    #[test]
+    fn legacy_mcmod_modlist_wrapper_single_entry() {
+        // GTNH：gtnhlib / BaublesExpanded 等用 {modListVersion, modList:[...]} 包装
+        let json = r#"{
+            "modListVersion": 2,
+            "modList": [
+                {"modid":"gtnhlib","name":"GTNH Lib","version":"0.5.0"}
+            ]
+        }"#;
+        let mut info = empty_info();
+        parse_mcmod_json(&mut dummy_archive(), json, &mut info);
+        assert_eq!(info.mod_id, "gtnhlib");
+        assert!(info.provides_ids.is_empty());
+    }
+
+    #[test]
+    fn legacy_mcmod_modlist_wrapper_multiple_entries() {
+        // gregtech：modList 里是 gregtech / gregtech_nh / ggfab / bartworks 等多条
+        let json = r#"{
+            "modListVersion": 2,
+            "modList": [
+                {"modid":"gregtech","name":"GregTech"},
+                {"modid":"gregtech_nh","name":"GTNH"},
+                {"modid":"bartworks","name":"BartWorks"}
+            ]
+        }"#;
+        let mut info = empty_info();
+        parse_mcmod_json(&mut dummy_archive(), json, &mut info);
+        assert_eq!(info.mod_id, "gregtech");
+        assert_eq!(
+            info.provides_ids,
+            vec!["gregtech_nh".to_string(), "bartworks".to_string()]
+        );
+    }
+
+    #[test]
+    fn legacy_mcmod_single_object_root() {
+        let json = r#"{"modid":"single","name":"Single"}"#;
+        let mut info = empty_info();
+        parse_mcmod_json(&mut dummy_archive(), json, &mut info);
+        assert_eq!(info.mod_id, "single");
+    }
+
+    #[test]
+    fn legacy_mcmod_modlist_not_array_is_ignored() {
+        let mut info = empty_info();
+        parse_mcmod_json(
+            &mut dummy_archive(),
+            r#"{"modListVersion":2,"modList":{}}"#,
+            &mut info,
+        );
+        assert!(info.mod_id.is_empty());
+        parse_mcmod_json(
+            &mut dummy_archive(),
+            r#"{"modListVersion":2,"modList":[]}"#,
+            &mut info,
+        );
+        assert!(info.mod_id.is_empty());
     }
 
     #[test]
