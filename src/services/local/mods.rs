@@ -201,7 +201,8 @@ struct CachedModMeta {
 /// 同名替换而 size 与毫秒 mtime 不变时，旧条目会被采信（评审 sourcery 指出）。
 /// v6：新增 `provides` 解析（issue #373）——旧缓存的 providesIds 只有嵌套 jar id，
 /// FFAPI 声明的 `fabric` / `fabric-api` 别名匹配不上，必须失效重扫。
-const MOD_META_CACHE_VERSION: u32 = 6;
+/// v7：多条目 `mcmod.info` / `[[mods]]` 的其余 modId 并入 providesIds，旧缓存缺这些 id。
+const MOD_META_CACHE_VERSION: u32 = 7;
 
 /// jar 的文件身份：创建时间与最后写时间（均为纳秒精度）的组合哈希。
 ///
@@ -1052,6 +1053,45 @@ fn base64_encode(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
 
+/// 转义 JSON 字符串内部的裸控制字符（`< 0x20`）：JSON 规范不允许字符串内出现裸控制
+/// 字符，部分真实 `fabric.mod.json` 却直接写入换行。只在字符串内部替换；`\"` 与转义
+/// 反斜杠不误判。
+fn escape_control_chars_in_strings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                out.push(ch);
+            }
+            '"' => {
+                in_string = false;
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// 解析 fabric.mod.json（源：`JsonNode.Parse(content)!.AsObject()`）：
 /// JSON 无效或非对象 → 不填充、返回 false（调用方继续尝试下一格式）。
 /// issue #165 扩展：额外读取 `id`（模组自身 id）与 `depends`（强制前置依赖）。
@@ -1064,7 +1104,11 @@ fn parse_fabric_json<R: Read + Seek>(
     content: &str,
     info: &mut ModInfo,
 ) -> bool {
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(content) else {
+    // 部分真实 jar（BetterEnd 4.0.11）在 description 里写了裸 LF，严格 JSON 解析失败；
+    // 仅在字符串内转义控制字符后重试一次，仍失败才放弃。
+    let parsed = serde_json::from_str::<Value>(content)
+        .or_else(|_| serde_json::from_str::<Value>(&escape_control_chars_in_strings(content)));
+    let Ok(Value::Object(obj)) = parsed else {
         return false;
     };
     // 先判定可用性再写字段：不可用时保持 info 原样，交由调用方回退下一格式
@@ -1287,6 +1331,18 @@ fn parse_forge_toml<R: Read + Seek>(
             }
         }
     }
+    // 多 [[mods]] 条目：其余条目的 modId 同属本 jar 提供的 id。
+    for other in mods.iter().skip(1) {
+        if let toml::Value::Table(t) = other
+            && let Some(id) = t
+                .get("modId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            info.provides_ids.push(id.to_string());
+        }
+    }
     let dep_key = if self_id.is_empty() {
         // 无 modId 时无法定位依赖表归属 → 不猜，直接放弃（宁可漏报也不误报）
         None
@@ -1397,6 +1453,19 @@ fn parse_mcmod_json<R: Read + Seek>(
     info.version = json_str(first, "version").unwrap_or_default();
     if let Some(id) = json_str(first, "modid").filter(|s| !s.trim().is_empty()) {
         info.mod_id = id.trim().to_string();
+    }
+
+    // 多条目 mcmod.info（GTNH 的 unimixins 打包了 gtnhmixins 等）：其余条目同样是本 jar
+    // 提供的 id，只记主条目会把它们的依赖误报为缺失。
+    for entry in arr.iter().skip(1) {
+        if let Some(id) = entry
+            .get("modid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            info.provides_ids.push(id.to_string());
+        }
     }
 
     // 源：authors 为 JsonArray → 各元素 `a!.ToString()`（元素为 null → NRE 被吞，
@@ -1859,6 +1928,28 @@ version="1.0"
         assert!(info.dependencies.is_empty());
     }
 
+    #[test]
+    fn fabric_tolerates_bare_newline_in_strings() {
+        // BetterEnd 4.0.11：description 里有裸 LF，严格解析失败 → 依赖被误报缺失
+        let json = "{\n  \"id\": \"betterend\",\n  \"name\": \"Better End\",\n  \"description\": \"first line\nsecond line\",\n  \"depends\": {\"fabricloader\": \">=0.14\"}\n}";
+        let mut info = empty_info();
+        assert!(parse_fabric_json(&mut dummy_archive(), json, &mut info));
+        assert_eq!(info.mod_id, "betterend");
+        assert!(info.description.contains("first line\nsecond line"));
+        assert_eq!(info.dependencies.len(), 1);
+        assert_eq!(info.dependencies[0].mod_id, "fabricloader");
+    }
+
+    #[test]
+    fn fabric_escaping_retry_preserves_escaped_quotes() {
+        let json = "{\"id\":\"a\",\"description\":\"say \\\"hi\\\"\nnext\"}";
+        let mut info = empty_info();
+        assert!(parse_fabric_json(&mut dummy_archive(), json, &mut info));
+        assert_eq!(info.mod_id, "a");
+        assert!(info.description.contains("say \"hi\""));
+        assert!(info.description.contains("next"));
+    }
+
     // ── forge / neoforge ──────────────────────────────────────
 
     #[test]
@@ -1984,6 +2075,24 @@ modId="m"
         let mut info = empty_info();
         let _ = parse_forge_toml(&mut dummy_archive(), toml, &mut info);
         assert_eq!(info.dependencies[0].version_range, "");
+    }
+
+    #[test]
+    fn forge_multiple_mods_entries_collect_provides_ids() {
+        let toml = r#"
+[[mods]]
+modId="bundle.main"
+displayName="Main"
+[[mods]]
+modId="bundle.extra"
+displayName="Extra"
+[[mods]]
+modId=""
+"#;
+        let mut info = empty_info();
+        assert!(parse_forge_toml(&mut dummy_archive(), toml, &mut info));
+        assert_eq!(info.mod_id, "bundle.main");
+        assert_eq!(info.provides_ids, vec!["bundle.extra".to_string()]);
     }
 
     // ── 缓存 round-trip（新字段必须能持久化并读回） ──────────────
@@ -3145,6 +3254,20 @@ version="1.0"
         assert_eq!(info.mod_id, "jeresources");
         // mcmod.info 的 dependencies 是加载顺序软依赖 → 不收录
         assert!(info.dependencies.is_empty(), "{:?}", info.dependencies);
+    }
+
+    #[test]
+    fn legacy_mcmod_multiple_entries_collect_provides_ids() {
+        // GTNH 的 unimixins 在 mcmod.info 里打包多条：其余条目的 modid 也是本 jar 提供
+        let json = r#"[
+            {"modid":"unimixins","name":"UniMixins"},
+            {"modid":"gtnhmixins","name":"GTNH Mixins"},
+            {"modid":"","name":"empty"}
+        ]"#;
+        let mut info = empty_info();
+        parse_mcmod_json(&mut dummy_archive(), json, &mut info);
+        assert_eq!(info.mod_id, "unimixins");
+        assert_eq!(info.provides_ids, vec!["gtnhmixins".to_string()]);
     }
 
     #[test]
