@@ -112,6 +112,10 @@ impl JavaDownloader {
         architecture: JavaArchitecture,
         package_type: JavaPackageType,
     ) -> Result<Option<JavaPackageInfo>, Error> {
+        if platform == JavaPlatform::Android {
+            // Adoptium 没有 Android 包，直接返回空，避免误取 glibc 构建。
+            return Ok(None);
+        }
         let body = self
             .get_string(&Self::build_adoptium_url(major_version))
             .await?;
@@ -160,11 +164,14 @@ impl JavaDownloader {
             JavaPlatform::Windows => "zip",
             JavaPlatform::Linux => "tar.gz",
             JavaPlatform::MacOS => "zip",
+            // Android 在 get_latest_from_zulu 已提前返回；此分支不可达。
+            JavaPlatform::Android => "zip",
         };
         let os = match platform {
             JavaPlatform::Windows => "windows",
             JavaPlatform::Linux => "linux",
             JavaPlatform::MacOS => "macos",
+            JavaPlatform::Android => "linux",
         };
         let arch = match architecture {
             JavaArchitecture::X64 => "x86_64",
@@ -189,6 +196,10 @@ impl JavaDownloader {
         architecture: JavaArchitecture,
         package_type: JavaPackageType,
     ) -> Result<Option<JavaPackageInfo>, Error> {
+        if platform == JavaPlatform::Android {
+            // Zulu 没有 Android 包，直接返回空。
+            return Ok(None);
+        }
         let url =
             Self::build_zulu_metadata_url(major_version, platform, architecture, package_type);
         let body = self.get_string(&url).await?;
@@ -369,6 +380,8 @@ fn map_adoptium_os(platform: JavaPlatform) -> &'static str {
         JavaPlatform::Windows => "windows",
         JavaPlatform::Linux => "linux",
         JavaPlatform::MacOS => "mac",
+        // Adoptium 无 Android 构建；该值不会匹配任何资产。
+        JavaPlatform::Android => "android",
     }
 }
 
@@ -406,6 +419,7 @@ fn is_portable_package(file_name: Option<&str>, platform: JavaPlatform) -> bool 
         JavaPlatform::Windows => lower.ends_with(".zip"),
         JavaPlatform::Linux => lower.ends_with(".tar.gz"),
         JavaPlatform::MacOS => lower.ends_with(".tar.gz") || lower.ends_with(".zip"),
+        JavaPlatform::Android => false,
     }
 }
 
@@ -535,4 +549,22 @@ fn to_comparable_version(value: Option<&Value>) -> Result<String, ()> {
         out.push_str(&format!("{n:08}"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_has_no_adoptium_or_zulu_packages() {
+        assert!(!is_portable_package(
+            Some("OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.1_12.tar.gz"),
+            JavaPlatform::Android
+        ));
+        assert!(!is_portable_package(
+            Some("zulu17.zip"),
+            JavaPlatform::Android
+        ));
+        assert_ne!(map_adoptium_os(JavaPlatform::Android), "linux");
+    }
 }

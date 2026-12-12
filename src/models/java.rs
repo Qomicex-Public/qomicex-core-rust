@@ -55,6 +55,8 @@ pub enum JavaPlatform {
     Windows = 0,
     Linux = 1,
     MacOS = 2,
+    /// Android 默认使用自带/下载 JRE；Adoptium/Zulu 没有对应包。
+    Android = 3,
 }
 
 /// Java 架构（源：JavaResult.cs 的 JavaArchitecture 枚举）。
