@@ -104,6 +104,28 @@ fn to_jstring(env: &mut JNIEnv, s: String) -> jstring {
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// panic payload → 文案（`panic!` 产生 `&str` 或 `String`，其他类型兜底）。
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+/// 全部 JNI 导出的统一入口：panic 不跨 FFI，转成与错误分支一致的
+/// `{"__error__": message}` JSON 返回。
+fn jni_guard(env: &mut JNIEnv, f: impl FnOnce(&mut JNIEnv) -> jstring) -> jstring {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *env))) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = panic_message(payload.as_ref());
+            android_log::error(&format!("jni panic: {message}"));
+            to_jstring(env, err_json(message).to_string())
+        }
+    }
+}
+
 /// 解析版本 JSON，返回 (id, inheritsFrom, minecraftVersion, clientVersion, mainClass)。
 fn parse_version_json(
     path: &Path,
@@ -292,9 +314,11 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_scanVersions(
     _class: JClass,
     game_root: JString,
 ) -> jstring {
-    let game_root = get_string(&mut env, game_root);
-    let result = scan_versions_impl(&game_root).to_string();
-    to_jstring(&mut env, result)
+    jni_guard(&mut env, |env| {
+        let game_root = get_string(env, game_root);
+        let result = scan_versions_impl(&game_root).to_string();
+        to_jstring(env, result)
+    })
 }
 
 // ============================== 认证 JNI ==============================
@@ -347,28 +371,30 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_yggdrasilAuth(
     password: JString,
     server_url: JString,
 ) -> jstring {
-    let username = get_string(&mut env, username);
-    let password = get_string(&mut env, password);
-    let server_url = get_string(&mut env, server_url);
-    let provider = YggdrasilAuthProvider::new(http_client(), server_url);
-    let request = AuthRequest {
-        username: Some(username),
-        password: Some(password),
-        access_token: None,
-        server_url: None,
-        is_offline: false,
-    };
-    let result: Value = match block_on(provider.authenticate_with_profiles(request)) {
-        Ok(outcome) => yggdrasil_outcome_json(&outcome),
-        Err(e) => json!({
-            "success": false,
-            "accessToken": null,
-            "clientToken": null,
-            "profiles": null,
-            "errorMessage": format!("认证失败: {e}")
-        }),
-    };
-    to_jstring(&mut env, result.to_string())
+    jni_guard(&mut env, |env| {
+        let username = get_string(env, username);
+        let password = get_string(env, password);
+        let server_url = get_string(env, server_url);
+        let provider = YggdrasilAuthProvider::new(http_client(), server_url);
+        let request = AuthRequest {
+            username: Some(username),
+            password: Some(password),
+            access_token: None,
+            server_url: None,
+            is_offline: false,
+        };
+        let result: Value = match block_on(provider.authenticate_with_profiles(request)) {
+            Ok(outcome) => yggdrasil_outcome_json(&outcome),
+            Err(e) => json!({
+                "success": false,
+                "accessToken": null,
+                "clientToken": null,
+                "profiles": null,
+                "errorMessage": format!("认证失败: {e}")
+            }),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.microsoftDeviceCode(clientId: String): String
@@ -379,22 +405,24 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_microsoftDevice
     _class: JClass,
     client_id: JString,
 ) -> jstring {
-    let client_id = get_string(&mut env, client_id);
-    let provider = MicrosoftAuthProvider::new(http_client(), client_id);
-    let result: Value = match block_on(provider.start_device_code()) {
-        Ok(Some(dc)) => json!({
-            "success": true,
-            "deviceCode": dc.device_code,
-            "userCode": dc.user_code,
-            "verificationUri": dc.verification_uri,
-            "interval": dc.interval,
-            "expiresIn": dc.expires_in,
-            "userType": "microsoft"
-        }),
-        Ok(None) => json!({"success": false, "errorMessage": "设备码登录暂不可用"}),
-        Err(e) => json!({"success": false, "errorMessage": format!("获取设备码失败: {e}")}),
-    };
-    to_jstring(&mut env, result.to_string())
+    jni_guard(&mut env, |env| {
+        let client_id = get_string(env, client_id);
+        let provider = MicrosoftAuthProvider::new(http_client(), client_id);
+        let result: Value = match block_on(provider.start_device_code()) {
+            Ok(Some(dc)) => json!({
+                "success": true,
+                "deviceCode": dc.device_code,
+                "userCode": dc.user_code,
+                "verificationUri": dc.verification_uri,
+                "interval": dc.interval,
+                "expiresIn": dc.expires_in,
+                "userType": "microsoft"
+            }),
+            Ok(None) => json!({"success": false, "errorMessage": "设备码登录暂不可用"}),
+            Err(e) => json!({"success": false, "errorMessage": format!("获取设备码失败: {e}")}),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.microsoftPoll(clientId: String, deviceCode: String): String
@@ -406,26 +434,28 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_microsoftPoll(
     client_id: JString,
     device_code: JString,
 ) -> jstring {
-    let client_id = get_string(&mut env, client_id);
-    let device_code = get_string(&mut env, device_code);
-    let provider = MicrosoftAuthProvider::new(http_client(), client_id);
-    let result: Value = match block_on(provider.poll_for_token(&device_code)) {
-        Ok(Some(p)) => json!({
-            "accessToken": p.access_token,
-            "refreshToken": p.refresh_token,
-            "error": p.error,
-            "isCompleted": p.is_completed,
-            "isPending": p.is_pending
-        }),
-        _ => json!({
-            "accessToken": null,
-            "refreshToken": null,
-            "error": "poll failed",
-            "isCompleted": false,
-            "isPending": true
-        }),
-    };
-    to_jstring(&mut env, result.to_string())
+    jni_guard(&mut env, |env| {
+        let client_id = get_string(env, client_id);
+        let device_code = get_string(env, device_code);
+        let provider = MicrosoftAuthProvider::new(http_client(), client_id);
+        let result: Value = match block_on(provider.poll_for_token(&device_code)) {
+            Ok(Some(p)) => json!({
+                "accessToken": p.access_token,
+                "refreshToken": p.refresh_token,
+                "error": p.error,
+                "isCompleted": p.is_completed,
+                "isPending": p.is_pending
+            }),
+            _ => json!({
+                "accessToken": null,
+                "refreshToken": null,
+                "error": "poll failed",
+                "isCompleted": false,
+                "isPending": true
+            }),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.microsoftCompleteLogin(clientId, accessToken, refreshToken): String
@@ -438,23 +468,25 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_microsoftComple
     access_token: JString,
     refresh_token: JString,
 ) -> jstring {
-    let client_id = get_string(&mut env, client_id);
-    let access_token = get_string(&mut env, access_token);
-    let refresh_token = get_string(&mut env, refresh_token);
-    let provider = MicrosoftAuthProvider::new(http_client(), client_id);
-    let result: Value = match block_on(provider.complete_login(&access_token, &refresh_token)) {
-        Ok(a) => auth_result_json(&a),
-        Err(e) => json!({
-            "success": false,
-            "username": null,
-            "accessToken": null,
-            "uuid": null,
-            "refreshToken": null,
-            "userType": null,
-            "errorMessage": format!("{e}")
-        }),
-    };
-    to_jstring(&mut env, result.to_string())
+    jni_guard(&mut env, |env| {
+        let client_id = get_string(env, client_id);
+        let access_token = get_string(env, access_token);
+        let refresh_token = get_string(env, refresh_token);
+        let provider = MicrosoftAuthProvider::new(http_client(), client_id);
+        let result: Value = match block_on(provider.complete_login(&access_token, &refresh_token)) {
+            Ok(a) => auth_result_json(&a),
+            Err(e) => json!({
+                "success": false,
+                "username": null,
+                "accessToken": null,
+                "uuid": null,
+                "refreshToken": null,
+                "userType": null,
+                "errorMessage": format!("{e}")
+            }),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.microsoftProfile(accessToken: String): String
@@ -466,13 +498,15 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_microsoftProfil
     _class: JClass,
     access_token: JString,
 ) -> jstring {
-    let access_token = get_string(&mut env, access_token);
-    let provider = MicrosoftAuthProvider::new(http_client(), String::new());
-    let result: Value = match block_on(provider.get_minecraft_profile(&access_token)) {
-        Ok(Some((id, name))) => json!({"id": id, "name": name}),
-        _ => Value::Null,
-    };
-    to_jstring(&mut env, result.to_string())
+    jni_guard(&mut env, |env| {
+        let access_token = get_string(env, access_token);
+        let provider = MicrosoftAuthProvider::new(http_client(), String::new());
+        let result: Value = match block_on(provider.get_minecraft_profile(&access_token)) {
+            Ok(Some((id, name))) => json!({"id": id, "name": name}),
+            _ => Value::Null,
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.microsoftRefresh(clientId: String, refreshToken: String): String
@@ -484,22 +518,24 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_microsoftRefres
     client_id: JString,
     refresh_token: JString,
 ) -> jstring {
-    let client_id = get_string(&mut env, client_id);
-    let refresh_token = get_string(&mut env, refresh_token);
-    let provider = MicrosoftAuthProvider::new(http_client(), client_id);
-    let result: Value = match block_on(provider.refresh_login(&refresh_token)) {
-        Ok(a) => auth_result_json(&a),
-        Err(e) => json!({
-            "success": false,
-            "username": null,
-            "accessToken": null,
-            "uuid": null,
-            "refreshToken": null,
-            "userType": null,
-            "errorMessage": format!("{e}")
-        }),
-    };
-    to_jstring(&mut env, result.to_string())
+    jni_guard(&mut env, |env| {
+        let client_id = get_string(env, client_id);
+        let refresh_token = get_string(env, refresh_token);
+        let provider = MicrosoftAuthProvider::new(http_client(), client_id);
+        let result: Value = match block_on(provider.refresh_login(&refresh_token)) {
+            Ok(a) => auth_result_json(&a),
+            Err(e) => json!({
+                "success": false,
+                "username": null,
+                "accessToken": null,
+                "uuid": null,
+                "refreshToken": null,
+                "userType": null,
+                "errorMessage": format!("{e}")
+            }),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 // ============================== 资源中心（Modrinth）JNI ==============================
@@ -975,104 +1011,64 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_resourceSearch(
     _class: JClass,
     request_json: JString,
 ) -> jstring {
-    let request_json = get_string(&mut env, request_json);
-    let req: Value = serde_json::from_str(&request_json).unwrap_or(Value::Null);
-    let source = req
-        .get("source")
-        .and_then(|s| s.as_str())
-        .unwrap_or("modrinth");
-    let category = req
-        .get("category")
-        .and_then(|s| s.as_str())
-        .unwrap_or("mod");
-    let keyword = req.get("keyword").and_then(|s| s.as_str()).unwrap_or("");
-    let page = req.get("page").and_then(|p| p.as_i64()).unwrap_or(1) as i32;
-    let page_size = req.get("pageSize").and_then(|p| p.as_i64()).unwrap_or(20) as i32;
-    let sort = req
-        .get("sort")
-        .and_then(|s| s.as_str())
-        .unwrap_or("relevance");
-    let game_version = req
-        .get("gameVersion")
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
-    let loader = req.get("loader").and_then(|s| s.as_str()).unwrap_or("");
+    jni_guard(&mut env, |env| {
+        let request_json = get_string(env, request_json);
+        let req: Value = serde_json::from_str(&request_json).unwrap_or(Value::Null);
+        let source = req
+            .get("source")
+            .and_then(|s| s.as_str())
+            .unwrap_or("modrinth");
+        let category = req
+            .get("category")
+            .and_then(|s| s.as_str())
+            .unwrap_or("mod");
+        let keyword = req.get("keyword").and_then(|s| s.as_str()).unwrap_or("");
+        let page = req.get("page").and_then(|p| p.as_i64()).unwrap_or(1) as i32;
+        let page_size = req.get("pageSize").and_then(|p| p.as_i64()).unwrap_or(20) as i32;
+        let sort = req
+            .get("sort")
+            .and_then(|s| s.as_str())
+            .unwrap_or("relevance");
+        let game_version = req
+            .get("gameVersion")
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        let loader = req.get("loader").and_then(|s| s.as_str()).unwrap_or("");
 
-    let result: Value = match source {
-        "modrinth" => {
-            let mr = ModrinthBase::new(http_client(), None);
-            let loader_arr: Vec<String> = if loader.is_empty() {
-                Vec::new()
-            } else {
-                vec![loader.to_string()]
-            };
-            let loader_slice: Option<Vec<String>> = if loader_arr.is_empty() {
-                None
-            } else {
-                Some(loader_arr.clone())
-            };
-            let gv_opt: Option<String> = if game_version.is_empty() {
-                None
-            } else {
-                Some(game_version.to_string())
-            };
-
-            match block_on(mr.search(
-                keyword,
-                Some(category),
-                gv_opt.as_deref(),
-                None,
-                loader_slice.as_deref(),
-                mr_index(sort),
-                page - 1,
-                page_size,
-            )) {
-                Ok(res) => {
-                    let items: Vec<Value> = res.results.iter().map(mr_item_json).collect();
-                    json!({
-                        "items": items,
-                        "total": res.total_results,
-                        "page": page,
-                        "pageSize": page_size
-                    })
-                }
-                Err(e) => err_json(format!("{e}")),
-            }
-        }
-        "curseforge" => {
-            let api_key = req.get("apiKey").and_then(|s| s.as_str()).unwrap_or("");
-            if api_key.is_empty() {
-                err_json("CurseForge API Key 未配置".to_string())
-            } else {
-                let cf = CurseForgeBase::new(http_client(), api_key.to_string(), None);
-                let gv_opt: Option<Vec<String>> = if game_version.is_empty() {
+        let result: Value = match source {
+            "modrinth" => {
+                let mr = ModrinthBase::new(http_client(), None);
+                let loader_arr: Vec<String> = if loader.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![loader.to_string()]
+                };
+                let loader_slice: Option<Vec<String>> = if loader_arr.is_empty() {
                     None
                 } else {
-                    Some(vec![game_version.to_string()])
+                    Some(loader_arr.clone())
                 };
-                let loader_arr: Vec<String> = cf_loader(loader)
-                    .map(|l| vec![l.to_string()])
-                    .unwrap_or_default();
-                let loader_slice: Option<&[String]> = if loader_arr.is_empty() {
+                let gv_opt: Option<String> = if game_version.is_empty() {
                     None
                 } else {
-                    Some(&loader_arr)
+                    Some(game_version.to_string())
                 };
-                match block_on(cf.search(
+
+                match block_on(mr.search(
                     keyword,
+                    Some(category),
                     gv_opt.as_deref(),
                     None,
-                    loader_slice,
-                    Some(cf_sort(sort)),
-                    Some(page),
-                    Some(page_size),
-                    cf_class_id(category),
+                    loader_slice.as_deref(),
+                    mr_index(sort),
+                    page - 1,
+                    page_size,
                 )) {
                     Ok(res) => {
-                        let items: Vec<Value> = res.results.iter().map(cf_item_json).collect();
+                        let items: Vec<Value> = res.results.iter().map(mr_item_json).collect();
                         json!({
                             "items": items,
-                            "total": res.total_count,
+                            "total": res.total_results,
                             "page": page,
                             "pageSize": page_size
                         })
@@ -1080,59 +1076,101 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_resourceSearch(
                     Err(e) => err_json(format!("{e}")),
                 }
             }
-        }
-        "ftb" => {
-            if !category.eq_ignore_ascii_case("modpack") {
-                json!({ "items": [], "total": 0, "page": page, "pageSize": page_size })
-            } else {
-                let ftb = FtbBase::new(http_client(), None, None);
-                let query_opt = if keyword.is_empty() {
-                    None
+            "curseforge" => {
+                let api_key = req.get("apiKey").and_then(|s| s.as_str()).unwrap_or("");
+                if api_key.is_empty() {
+                    err_json("CurseForge API Key 未配置".to_string())
                 } else {
-                    Some(keyword)
-                };
-                let gv_opt = if game_version.is_empty() {
-                    None
-                } else {
-                    Some(game_version)
-                };
-                let loader_opt = if loader.is_empty() {
-                    None
-                } else {
-                    Some(loader)
-                };
-                match block_on(ftb.search(
-                    query_opt,
-                    None,
-                    gv_opt,
-                    loader_opt,
-                    ftb_sort(sort),
-                    1000,
-                )) {
-                    Ok(packs) => {
-                        let total = packs.len();
-                        let page_idx = page.max(1);
-                        let size = page_size.max(1) as usize;
-                        let page_items: Vec<Value> = packs
-                            .iter()
-                            .skip((page_idx as usize - 1) * size)
-                            .take(size)
-                            .map(ftb_item_json)
-                            .collect();
-                        json!({
-                            "items": page_items,
-                            "total": total,
-                            "page": page_idx,
-                            "pageSize": page_size
-                        })
+                    let cf = CurseForgeBase::new(http_client(), api_key.to_string(), None);
+                    let gv_opt: Option<Vec<String>> = if game_version.is_empty() {
+                        None
+                    } else {
+                        Some(vec![game_version.to_string()])
+                    };
+                    let loader_arr: Vec<String> = cf_loader(loader)
+                        .map(|l| vec![l.to_string()])
+                        .unwrap_or_default();
+                    let loader_slice: Option<&[String]> = if loader_arr.is_empty() {
+                        None
+                    } else {
+                        Some(&loader_arr)
+                    };
+                    match block_on(cf.search(
+                        keyword,
+                        gv_opt.as_deref(),
+                        None,
+                        loader_slice,
+                        Some(cf_sort(sort)),
+                        Some(page),
+                        Some(page_size),
+                        cf_class_id(category),
+                    )) {
+                        Ok(res) => {
+                            let items: Vec<Value> = res.results.iter().map(cf_item_json).collect();
+                            json!({
+                                "items": items,
+                                "total": res.total_count,
+                                "page": page,
+                                "pageSize": page_size
+                            })
+                        }
+                        Err(e) => err_json(format!("{e}")),
                     }
-                    Err(e) => err_json(format!("{e}")),
                 }
             }
-        }
-        _ => err_json(format!("资源源 {source} 暂不支持")),
-    };
-    to_jstring(&mut env, result.to_string())
+            "ftb" => {
+                if !category.eq_ignore_ascii_case("modpack") {
+                    json!({ "items": [], "total": 0, "page": page, "pageSize": page_size })
+                } else {
+                    let ftb = FtbBase::new(http_client(), None, None);
+                    let query_opt = if keyword.is_empty() {
+                        None
+                    } else {
+                        Some(keyword)
+                    };
+                    let gv_opt = if game_version.is_empty() {
+                        None
+                    } else {
+                        Some(game_version)
+                    };
+                    let loader_opt = if loader.is_empty() {
+                        None
+                    } else {
+                        Some(loader)
+                    };
+                    match block_on(ftb.search(
+                        query_opt,
+                        None,
+                        gv_opt,
+                        loader_opt,
+                        ftb_sort(sort),
+                        1000,
+                    )) {
+                        Ok(packs) => {
+                            let total = packs.len();
+                            let page_idx = page.max(1);
+                            let size = page_size.max(1) as usize;
+                            let page_items: Vec<Value> = packs
+                                .iter()
+                                .skip((page_idx as usize - 1) * size)
+                                .take(size)
+                                .map(ftb_item_json)
+                                .collect();
+                            json!({
+                                "items": page_items,
+                                "total": total,
+                                "page": page_idx,
+                                "pageSize": page_size
+                            })
+                        }
+                        Err(e) => err_json(format!("{e}")),
+                    }
+                }
+            }
+            _ => err_json(format!("资源源 {source} 暂不支持")),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.resourceDetail(id: String, source: String, category: String, apiKey: String): String
@@ -1146,41 +1184,43 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_resourceDetail(
     category: JString,
     api_key: JString,
 ) -> jstring {
-    let id = get_string(&mut env, id);
-    let source = get_string(&mut env, source);
-    let category = get_string(&mut env, category);
-    let api_key = get_string(&mut env, api_key);
-    let result: Value = match source.as_str() {
-        "modrinth" => {
-            let mr = ModrinthBase::new(http_client(), None);
-            block_on(mr_detail_json(&mr, &http_client(), &id))
-        }
-        "curseforge" => {
-            if api_key.is_empty() {
-                err_json("CurseForge API Key 未配置".to_string())
-            } else {
-                let cf = CurseForgeBase::new(http_client(), api_key, None);
-                let result = match block_on(cf.get_mod_info(&id)) {
-                    Ok(info) => cf_detail_json(&info, &category),
-                    Err(e) => err_json(format!("{e}")),
-                };
-                result
+    jni_guard(&mut env, |env| {
+        let id = get_string(env, id);
+        let source = get_string(env, source);
+        let category = get_string(env, category);
+        let api_key = get_string(env, api_key);
+        let result: Value = match source.as_str() {
+            "modrinth" => {
+                let mr = ModrinthBase::new(http_client(), None);
+                block_on(mr_detail_json(&mr, &http_client(), &id))
             }
-        }
-        "ftb" => {
-            let ftb = FtbBase::new(http_client(), None, None);
-            match id.parse::<i32>() {
-                Ok(ftb_id) => match block_on(ftb.get_pack_detail(ftb_id)) {
-                    Ok(Some(pack)) => ftb_detail_json(&pack),
-                    Ok(None) => err_json("整合包不存在".to_string()),
-                    Err(e) => err_json(format!("{e}")),
-                },
-                Err(_) => err_json("无效的整合包 ID".to_string()),
+            "curseforge" => {
+                if api_key.is_empty() {
+                    err_json("CurseForge API Key 未配置".to_string())
+                } else {
+                    let cf = CurseForgeBase::new(http_client(), api_key, None);
+                    let result = match block_on(cf.get_mod_info(&id)) {
+                        Ok(info) => cf_detail_json(&info, &category),
+                        Err(e) => err_json(format!("{e}")),
+                    };
+                    result
+                }
             }
-        }
-        _ => err_json(format!("资源源 {source} 暂不支持")),
-    };
-    to_jstring(&mut env, result.to_string())
+            "ftb" => {
+                let ftb = FtbBase::new(http_client(), None, None);
+                match id.parse::<i32>() {
+                    Ok(ftb_id) => match block_on(ftb.get_pack_detail(ftb_id)) {
+                        Ok(Some(pack)) => ftb_detail_json(&pack),
+                        Ok(None) => err_json("整合包不存在".to_string()),
+                        Err(e) => err_json(format!("{e}")),
+                    },
+                    Err(_) => err_json("无效的整合包 ID".to_string()),
+                }
+            }
+            _ => err_json(format!("资源源 {source} 暂不支持")),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.resourceVersions(id: String, source: String, gameVersion: String, loader: String, apiKey: String): String
@@ -1195,37 +1235,39 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_resourceVersion
     loader: JString,
     api_key: JString,
 ) -> jstring {
-    let id = get_string(&mut env, id);
-    let source = get_string(&mut env, source);
-    let game_version = get_string(&mut env, game_version);
-    let loader = get_string(&mut env, loader);
-    let api_key = get_string(&mut env, api_key);
-    let result: Value = match source.as_str() {
-        "modrinth" => {
-            let mr = ModrinthBase::new(http_client(), None);
-            match block_on(mr.get_project_version_info(&id)) {
-                Ok(versions) => {
-                    let items: Vec<Value> = versions.iter().map(mr_version_json).collect();
-                    json!(items)
+    jni_guard(&mut env, |env| {
+        let id = get_string(env, id);
+        let source = get_string(env, source);
+        let game_version = get_string(env, game_version);
+        let loader = get_string(env, loader);
+        let api_key = get_string(env, api_key);
+        let result: Value = match source.as_str() {
+            "modrinth" => {
+                let mr = ModrinthBase::new(http_client(), None);
+                match block_on(mr.get_project_version_info(&id)) {
+                    Ok(versions) => {
+                        let items: Vec<Value> = versions.iter().map(mr_version_json).collect();
+                        json!(items)
+                    }
+                    Err(e) => err_json(format!("{e}")),
                 }
-                Err(e) => err_json(format!("{e}")),
             }
-        }
-        "curseforge" => {
-            if api_key.is_empty() {
-                err_json("CurseForge API Key 未配置".to_string())
-            } else {
-                let cf = CurseForgeBase::new(http_client(), api_key, None);
-                block_on(cf_versions_json(&cf, &id, &game_version, &loader))
+            "curseforge" => {
+                if api_key.is_empty() {
+                    err_json("CurseForge API Key 未配置".to_string())
+                } else {
+                    let cf = CurseForgeBase::new(http_client(), api_key, None);
+                    block_on(cf_versions_json(&cf, &id, &game_version, &loader))
+                }
             }
-        }
-        "ftb" => {
-            let ftb = FtbBase::new(http_client(), None, None);
-            block_on(ftb_versions_json(&ftb, &id, &game_version, &loader))
-        }
-        _ => err_json(format!("资源源 {source} 暂不支持")),
-    };
-    to_jstring(&mut env, result.to_string())
+            "ftb" => {
+                let ftb = FtbBase::new(http_client(), None, None);
+                block_on(ftb_versions_json(&ftb, &id, &game_version, &loader))
+            }
+            _ => err_json(format!("资源源 {source} 暂不支持")),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.resourceVersionDownloads(id: String, versionId: String, source: String, apiKey: String): String
@@ -1239,73 +1281,75 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_resourceVersion
     source: JString,
     api_key: JString,
 ) -> jstring {
-    let id = get_string(&mut env, id);
-    let version_id = get_string(&mut env, version_id);
-    let source = get_string(&mut env, source);
-    let api_key = get_string(&mut env, api_key);
-    let result: Value = match source.as_str() {
-        "modrinth" => {
-            let mr = ModrinthBase::new(http_client(), None);
-            match block_on(mr.get_version_info(&version_id)) {
-                Ok(v) => {
-                    let files: Vec<Value> = v
-                        .files
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|f| {
-                            json!({
-                                "url": f.download_url,
-                                "fileName": f.filename,
-                                "size": f.size
+    jni_guard(&mut env, |env| {
+        let id = get_string(env, id);
+        let version_id = get_string(env, version_id);
+        let source = get_string(env, source);
+        let api_key = get_string(env, api_key);
+        let result: Value = match source.as_str() {
+            "modrinth" => {
+                let mr = ModrinthBase::new(http_client(), None);
+                match block_on(mr.get_version_info(&version_id)) {
+                    Ok(v) => {
+                        let files: Vec<Value> = v
+                            .files
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|f| {
+                                json!({
+                                    "url": f.download_url,
+                                    "fileName": f.filename,
+                                    "size": f.size
+                                })
                             })
-                        })
-                        .collect();
-                    json!(files)
-                }
-                Err(e) => err_json(format!("{e}")),
-            }
-        }
-        "curseforge" => {
-            if api_key.is_empty() {
-                err_json("CurseForge API Key 未配置".to_string())
-            } else {
-                let cf = CurseForgeBase::new(http_client(), api_key, None);
-                match block_on(cf.get_download_url(&id, &version_id)) {
-                    Ok(url) => json!([json!({ "url": url, "fileName": "", "size": 0 })]),
+                            .collect();
+                        json!(files)
+                    }
                     Err(e) => err_json(format!("{e}")),
                 }
             }
-        }
-        "ftb" => {
-            let ftb = FtbBase::new(http_client(), None, None);
-            match (id.parse::<i32>(), version_id.parse::<i32>()) {
-                (Ok(pack_id), Ok(ver_id)) => {
-                    match block_on(ftb.get_version_detail(pack_id, ver_id)) {
-                        Ok(Some(detail)) => {
-                            let files: Vec<Value> = detail
-                                .files
-                                .unwrap_or_default()
-                                .into_iter()
-                                .filter(|f| f.name.to_lowercase().ends_with(".zip"))
-                                .map(|f| {
-                                    json!({
-                                        "url": f.url,
-                                        "fileName": f.name,
-                                        "size": f.size
-                                    })
-                                })
-                                .collect();
-                            json!(files)
-                        }
-                        _ => json!([]),
+            "curseforge" => {
+                if api_key.is_empty() {
+                    err_json("CurseForge API Key 未配置".to_string())
+                } else {
+                    let cf = CurseForgeBase::new(http_client(), api_key, None);
+                    match block_on(cf.get_download_url(&id, &version_id)) {
+                        Ok(url) => json!([json!({ "url": url, "fileName": "", "size": 0 })]),
+                        Err(e) => err_json(format!("{e}")),
                     }
                 }
-                _ => json!([]),
             }
-        }
-        _ => err_json(format!("资源源 {source} 暂不支持")),
-    };
-    to_jstring(&mut env, result.to_string())
+            "ftb" => {
+                let ftb = FtbBase::new(http_client(), None, None);
+                match (id.parse::<i32>(), version_id.parse::<i32>()) {
+                    (Ok(pack_id), Ok(ver_id)) => {
+                        match block_on(ftb.get_version_detail(pack_id, ver_id)) {
+                            Ok(Some(detail)) => {
+                                let files: Vec<Value> = detail
+                                    .files
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|f| f.name.to_lowercase().ends_with(".zip"))
+                                    .map(|f| {
+                                        json!({
+                                            "url": f.url,
+                                            "fileName": f.name,
+                                            "size": f.size
+                                        })
+                                    })
+                                    .collect();
+                                json!(files)
+                            }
+                            _ => json!([]),
+                        }
+                    }
+                    _ => json!([]),
+                }
+            }
+            _ => err_json(format!("资源源 {source} 暂不支持")),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 依赖递归解析（对齐 C# ResolveMRDeps：depth>5 截断、visited 去重、best 版本选择、required 递归）。
@@ -1541,47 +1585,20 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_resourceDepende
     loader: JString,
     api_key: JString,
 ) -> jstring {
-    let id = get_string(&mut env, id);
-    let source = get_string(&mut env, source);
-    let version_id = get_string(&mut env, version_id);
-    let game_version = get_string(&mut env, game_version);
-    let loader = get_string(&mut env, loader);
-    let api_key = get_string(&mut env, api_key);
+    jni_guard(&mut env, |env| {
+        let id = get_string(env, id);
+        let source = get_string(env, source);
+        let version_id = get_string(env, version_id);
+        let game_version = get_string(env, game_version);
+        let loader = get_string(env, loader);
+        let api_key = get_string(env, api_key);
 
-    let result: Value = match source.as_str() {
-        "modrinth" => {
-            let mr = ModrinthBase::new(http_client(), None);
-            let mut visited: HashSet<String> = HashSet::new();
-            json!(block_on(resolve_mr_deps(
-                &mr,
-                id,
-                if version_id.is_empty() {
-                    None
-                } else {
-                    Some(version_id)
-                },
-                if game_version.is_empty() {
-                    None
-                } else {
-                    Some(game_version)
-                },
-                if loader.is_empty() {
-                    None
-                } else {
-                    Some(loader)
-                },
-                &mut visited,
-                0,
-            )))
-        }
-        "curseforge" => {
-            if api_key.is_empty() {
-                err_json("CurseForge API Key 未配置".to_string())
-            } else {
-                let cf = CurseForgeBase::new(http_client(), api_key, None);
+        let result: Value = match source.as_str() {
+            "modrinth" => {
+                let mr = ModrinthBase::new(http_client(), None);
                 let mut visited: HashSet<String> = HashSet::new();
-                json!(block_on(resolve_cf_deps(
-                    &cf,
+                json!(block_on(resolve_mr_deps(
+                    &mr,
                     id,
                     if version_id.is_empty() {
                         None
@@ -1593,15 +1610,44 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_resourceDepende
                     } else {
                         Some(game_version)
                     },
+                    if loader.is_empty() {
+                        None
+                    } else {
+                        Some(loader)
+                    },
                     &mut visited,
                     0,
                 )))
             }
-        }
-        "ftb" => json!([]),
-        _ => err_json(format!("资源源 {source} 暂不支持")),
-    };
-    to_jstring(&mut env, result.to_string())
+            "curseforge" => {
+                if api_key.is_empty() {
+                    err_json("CurseForge API Key 未配置".to_string())
+                } else {
+                    let cf = CurseForgeBase::new(http_client(), api_key, None);
+                    let mut visited: HashSet<String> = HashSet::new();
+                    json!(block_on(resolve_cf_deps(
+                        &cf,
+                        id,
+                        if version_id.is_empty() {
+                            None
+                        } else {
+                            Some(version_id)
+                        },
+                        if game_version.is_empty() {
+                            None
+                        } else {
+                            Some(game_version)
+                        },
+                        &mut visited,
+                        0,
+                    )))
+                }
+            }
+            "ftb" => json!([]),
+            _ => err_json(format!("资源源 {source} 暂不支持")),
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.curseForgeVersions(id: String, gameVersion: String, loader: String, apiKey: String): String
@@ -1616,17 +1662,19 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_curseForgeVersi
     loader: JString,
     api_key: JString,
 ) -> jstring {
-    let id = get_string(&mut env, id);
-    let game_version = get_string(&mut env, game_version);
-    let loader = get_string(&mut env, loader);
-    let api_key = get_string(&mut env, api_key);
-    let result: Value = if api_key.is_empty() {
-        err_json("CurseForge API Key 未配置".to_string())
-    } else {
-        let cf = CurseForgeBase::new(http_client(), api_key, None);
-        block_on(cf_versions_json(&cf, &id, &game_version, &loader))
-    };
-    to_jstring(&mut env, result.to_string())
+    jni_guard(&mut env, |env| {
+        let id = get_string(env, id);
+        let game_version = get_string(env, game_version);
+        let loader = get_string(env, loader);
+        let api_key = get_string(env, api_key);
+        let result: Value = if api_key.is_empty() {
+            err_json("CurseForge API Key 未配置".to_string())
+        } else {
+            let cf = CurseForgeBase::new(http_client(), api_key, None);
+            block_on(cf_versions_json(&cf, &id, &game_version, &loader))
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 对应 Kotlin CoreBridge.ftbVersionDetail(packId: String, versionId: String): String
@@ -1638,19 +1686,21 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_ftbVersionDetai
     pack_id: JString,
     version_id: JString,
 ) -> jstring {
-    let pack_id = get_string(&mut env, pack_id);
-    let version_id = get_string(&mut env, version_id);
-    let result: Value = match (pack_id.parse::<i32>(), version_id.parse::<i32>()) {
-        (Ok(p), Ok(v)) => {
-            let ftb = FtbBase::new(http_client(), None, None);
-            match block_on(ftb.get_version_detail(p, v)) {
-                Ok(Some(detail)) => serde_json::to_value(detail).unwrap_or(Value::Null),
-                _ => Value::Null,
+    jni_guard(&mut env, |env| {
+        let pack_id = get_string(env, pack_id);
+        let version_id = get_string(env, version_id);
+        let result: Value = match (pack_id.parse::<i32>(), version_id.parse::<i32>()) {
+            (Ok(p), Ok(v)) => {
+                let ftb = FtbBase::new(http_client(), None, None);
+                match block_on(ftb.get_version_detail(p, v)) {
+                    Ok(Some(detail)) => serde_json::to_value(detail).unwrap_or(Value::Null),
+                    _ => Value::Null,
+                }
             }
-        }
-        _ => Value::Null,
-    };
-    to_jstring(&mut env, result.to_string())
+            _ => Value::Null,
+        };
+        to_jstring(env, result.to_string())
+    })
 }
 
 /// 本地文件元数据 → 前端 ModMetadata / ResourcePackMetadata / ShaderMetadata / DataPackMetadata。
@@ -1704,112 +1754,134 @@ pub extern "system" fn Java_com_qomicex_launcher_core_CoreBridge_instanceFilesMe
     category: JString,
     version_segmented: JString,
 ) -> jstring {
-    let game_dir = get_string(&mut env, game_dir);
-    let version_name = get_string(&mut env, version_name);
-    let category = get_string(&mut env, category);
-    let version_segmented = get_string(&mut env, version_segmented) == "true";
+    jni_guard(&mut env, |env| {
+        let game_dir = get_string(env, game_dir);
+        let version_name = get_string(env, version_name);
+        let category = get_string(env, category);
+        let version_segmented = get_string(env, version_segmented) == "true";
 
-    let factory = DefaultLocalResourcesFactory::new(http_client(), None);
-    let result: Value = match category.as_str() {
-        "mods" => match block_on(
-            factory
-                .create_mods(&game_dir, &version_name, version_segmented, "", None)
-                .get_mod_list(None),
-        ) {
-            Ok(list) => json!(
-                list.iter()
-                    .map(|m| {
-                        let mut j = local_meta_json(
-                            &m.file_path,
-                            &m.name,
-                            &m.description,
-                            &m.version,
-                            m.authors.clone(),
-                            m.curse_forge_id,
-                            &m.modrinth_id,
-                            0,
-                        );
-                        j["active"] = json!(m.is_active());
-                        j["mcmodId"] = Value::Null;
-                        j["chineseName"] = Value::Null;
-                        j["fileSize"] = Value::Null;
-                        j["lastModified"] = Value::Null;
-                        j
-                    })
-                    .collect::<Vec<Value>>()
-            ),
-            Err(e) => err_json(format!("{e}")),
-        },
-        "resourcepacks" => match block_on(
-            factory
-                .create_resourcepack(&game_dir, &version_name, version_segmented, "")
-                .get_resource_pack_list(),
-        ) {
-            Ok(list) => json!(
-                list.iter()
-                    .map(|r| {
-                        local_meta_json(
-                            &r.file_path,
-                            &r.name,
-                            &r.description,
-                            &r.version,
-                            Vec::new(),
-                            r.curse_forge_id,
-                            &r.modrinth_id,
-                            r.pack_format,
-                        )
-                    })
-                    .collect::<Vec<Value>>()
-            ),
-            Err(e) => err_json(format!("{e}")),
-        },
-        "shaders" => match block_on(
-            factory
-                .create_shaders(&game_dir, &version_name, version_segmented, "")
-                .get_shader_list(),
-        ) {
-            Ok(list) => json!(
-                list.iter()
-                    .map(|s| {
-                        local_meta_json(
-                            &s.file_path,
-                            &s.name,
-                            &s.description,
-                            &s.version,
-                            Vec::new(),
-                            s.curse_forge_id,
-                            &s.modrinth_id,
-                            0,
-                        )
-                    })
-                    .collect::<Vec<Value>>()
-            ),
-            Err(e) => err_json(format!("{e}")),
-        },
-        "datapacks" => match block_on(
-            factory
-                .create_data_packs(&game_dir, &version_name, version_segmented, "")
-                .get_data_pack_list(),
-        ) {
-            Ok(list) => json!(
-                list.iter()
-                    .map(|d| {
-                        local_meta_json(
-                            &d.file_path,
-                            &d.name,
-                            &d.description,
-                            &d.version,
-                            Vec::new(),
-                            d.curse_forge_id,
-                            &d.modrinth_id,
-                            d.pack_format,
-                        )
-                    })
-                    .collect::<Vec<Value>>()
-            ),
-            Err(e) => err_json(format!("{e}")),
-        },
-        _ => err_json(format!("未知资源分类 {category}")),
-    };
-    to_jstring(&mut env, result.to_string())
+        let factory = DefaultLocalResourcesFactory::new(http_client(), None);
+        let result: Value = match category.as_str() {
+            "mods" => match block_on(
+                factory
+                    .create_mods(&game_dir, &version_name, version_segmented, "", None)
+                    .get_mod_list(None),
+            ) {
+                Ok(list) => json!(
+                    list.iter()
+                        .map(|m| {
+                            let mut j = local_meta_json(
+                                &m.file_path,
+                                &m.name,
+                                &m.description,
+                                &m.version,
+                                m.authors.clone(),
+                                m.curse_forge_id,
+                                &m.modrinth_id,
+                                0,
+                            );
+                            j["active"] = json!(m.is_active());
+                            j["mcmodId"] = Value::Null;
+                            j["chineseName"] = Value::Null;
+                            j["fileSize"] = Value::Null;
+                            j["lastModified"] = Value::Null;
+                            j
+                        })
+                        .collect::<Vec<Value>>()
+                ),
+                Err(e) => err_json(format!("{e}")),
+            },
+            "resourcepacks" => match block_on(
+                factory
+                    .create_resourcepack(&game_dir, &version_name, version_segmented, "")
+                    .get_resource_pack_list(),
+            ) {
+                Ok(list) => json!(
+                    list.iter()
+                        .map(|r| {
+                            local_meta_json(
+                                &r.file_path,
+                                &r.name,
+                                &r.description,
+                                &r.version,
+                                Vec::new(),
+                                r.curse_forge_id,
+                                &r.modrinth_id,
+                                r.pack_format,
+                            )
+                        })
+                        .collect::<Vec<Value>>()
+                ),
+                Err(e) => err_json(format!("{e}")),
+            },
+            "shaders" => match block_on(
+                factory
+                    .create_shaders(&game_dir, &version_name, version_segmented, "")
+                    .get_shader_list(),
+            ) {
+                Ok(list) => json!(
+                    list.iter()
+                        .map(|s| {
+                            local_meta_json(
+                                &s.file_path,
+                                &s.name,
+                                &s.description,
+                                &s.version,
+                                Vec::new(),
+                                s.curse_forge_id,
+                                &s.modrinth_id,
+                                0,
+                            )
+                        })
+                        .collect::<Vec<Value>>()
+                ),
+                Err(e) => err_json(format!("{e}")),
+            },
+            "datapacks" => match block_on(
+                factory
+                    .create_data_packs(&game_dir, &version_name, version_segmented, "")
+                    .get_data_pack_list(),
+            ) {
+                Ok(list) => json!(
+                    list.iter()
+                        .map(|d| {
+                            local_meta_json(
+                                &d.file_path,
+                                &d.name,
+                                &d.description,
+                                &d.version,
+                                Vec::new(),
+                                d.curse_forge_id,
+                                &d.modrinth_id,
+                                d.pack_format,
+                            )
+                        })
+                        .collect::<Vec<Value>>()
+                ),
+                Err(e) => err_json(format!("{e}")),
+            },
+            _ => err_json(format!("未知资源分类 {category}")),
+        };
+        to_jstring(env, result.to_string())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::panic_message;
+
+    #[test]
+    fn panic_message_handles_str() {
+        assert_eq!(panic_message(&"boom"), "boom");
+    }
+
+    #[test]
+    fn panic_message_handles_string() {
+        assert_eq!(panic_message(&String::from("boom")), "boom");
+    }
+
+    #[test]
+    fn panic_message_handles_other() {
+        assert_eq!(panic_message(&42_u32), "unknown panic");
+    }
 }

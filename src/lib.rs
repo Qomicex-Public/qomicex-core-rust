@@ -17,6 +17,8 @@ pub mod builder;
 pub mod core;
 pub mod error;
 pub mod event;
+// 导出符号只在 Android 产物中存在；test 分支让桌面 `cargo test` 仍能编译检查。
+#[cfg(any(target_os = "android", test))]
 pub mod jni;
 pub mod models;
 pub mod net;
