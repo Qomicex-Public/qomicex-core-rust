@@ -26,7 +26,6 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::Error;
 use crate::net::NetworkConfig;
-use crate::util::command_line::split_command_line;
 use crate::util::lib_helper;
 
 /// 安装器接口（源：`IInstaller` 接口，IInstaller.cs）。
@@ -413,91 +412,6 @@ impl InstallerBase {
             }
         }
         Ok(String::new())
-    }
-
-    /// 运行安装进程并等待退出（源：`RunInstallProcess(arguments, program)` 实例方法，
-    /// 未使用实例状态 → 移植为静态方法）。
-    ///
-    /// 平台分支（B8 定案：android 归 linux）：
-    /// - Windows：`program` 为空 → `cmd.exe`；program 为 cmd.exe 时参数加
-    ///   `/c ` 前缀，否则原样传递；
-    /// - 非 Windows：`program` 为空 → `/bin/bash`（存在时）否则 `/bin/sh`；
-    ///   program 为 `/bin/bash` 时参数以 `-c "{arguments}"` 前缀，否则原样传递；
-    /// - stdout/stderr 重定向（对应 `RedirectStandardOutput/Error = true`），
-    ///   输出不消费即丢弃（源 `BeginOutputReadLine` 事件未处理）；
-    /// - 返回子进程退出码；启动失败（源 `Process.Start()` 抛异常）→ 记日志返回 -1。
-    ///   ⚠️ 差异：源 stdin 继承父进程，Rust `output()` 关闭 stdin；源
-    ///   `CreateNoWindow`（Windows 无控制台窗口）无 std 等价物（见日志 D8）。
-    ///
-    /// ⚠️ 关键修复（对照 C# `ProcessStartInfo.Arguments`）：C# 是把 `arguments` 当
-    /// **命令行字符串**交给 Win32 `CreateProcess` 解析（按 Windows 命令行规则切词），
-    /// 因此 java.exe 拿到的是拆分后的独立参数。而 Rust `Command::arg(arguments)` 会把
-    /// 整个字符串当作**单个字面参数**（不做命令行切词）传给 java → java 把
-    /// `-cp "…classpath…" main …` 判为 `Unrecognized option` → `Could not create the
-    /// Java Virtual Machine` → 退出码 1（binarypatcher/installertools 等 java 处理器全失败）。
-    /// 修复：Windows 下对非 cmd 程序（java 等）复用 `util::command_line::split_command_line`
-    /// （CommandLineToArgvW 规则，launch 路径已用）切词，逐参数 `.arg()`。
-    pub(crate) fn run_install_process(arguments: &str, program: Option<&str>) -> i32 {
-        let program = match program {
-            Some(p) => p.to_string(),
-            None if cfg!(target_os = "windows") => "cmd.exe".to_string(),
-            None if Path::new("/bin/bash").exists() => "/bin/bash".to_string(),
-            None => "/bin/sh".to_string(),
-        };
-
-        let mut _command = std::process::Command::new(&program);
-        #[cfg(windows)]
-        {
-            if program == "cmd.exe" {
-                // cmd 仍需原始命令串，交由 cmd 自身的解析器处理
-                _command.arg("/c").arg(arguments);
-            } else {
-                // java 等非 cmd 程序：按 Windows 命令行规则切词、逐参数传递（对齐 C#）
-                for token in split_command_line(arguments) {
-                    _command.arg(token);
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            if program == "/bin/bash" {
-                _command.arg("-c").arg(format!("\"{arguments}\""));
-            } else {
-                // Java processors receive the same argv semantics as Windows; do not pass
-                // the complete command line as one literal argument.
-                for token in split_command_line(arguments) {
-                    _command.arg(token);
-                }
-            }
-        }
-        _command.stdout(std::process::Stdio::piped());
-        _command.stderr(std::process::Stdio::piped());
-
-        match _command.output() {
-            Ok(output) => output.status.code().unwrap_or(-1),
-            Err(e) => {
-                eprintln!("启动安装进程失败（{program}）：{e}");
-                -1
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::InstallerBase;
-
-    #[test]
-    fn direct_process_receives_split_arguments() {
-        #[cfg(windows)]
-        let (program, arguments) = ("powershell.exe", r#"-NoProfile -Command "exit 0""#);
-        #[cfg(not(windows))]
-        let (program, arguments) = ("/bin/sh", r#"-c "exit 0""#);
-
-        assert_eq!(
-            InstallerBase::run_install_process(arguments, Some(program)),
-            0
-        );
     }
 }
 

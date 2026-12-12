@@ -35,6 +35,9 @@ use crate::error::Error;
 use crate::net::NetworkConfig;
 use crate::services::download::checksum::sha1_hex;
 use crate::services::installers::installer::InstallerBase;
+use crate::services::launch::process::run_jvm_blocking;
+use crate::util::command_line::split_command_line;
+use crate::util::platform::{get_separator, java_home_from_executable};
 
 /// 源 URL 替换映射条目（源：`internal struct SourcesList { Original; Default; }`）。
 pub(crate) struct SourcesList {
@@ -188,12 +191,27 @@ impl ForgeInstallerBase {
         }
 
         // 源：`string command = $"-cp \"{cps}{separator}{jarPath}\" {mainClass} {args}";`
-        let command = format!("-cp \"{cps}{separator}{jar_path}\" {main_class} {args}");
-        let exit_code = InstallerBase::run_install_process(&command, Some(java_path));
+        let separator = get_separator();
+        let command_display = format!("-cp {cps}{separator}{jar_path} {main_class} {args}");
+        let classpath = processor_classpath(&cps, &jar_path);
+        let exit_code = run_jvm_blocking(qomicex_platform::JvmLaunchPlan {
+            java_home: java_home_from_executable(java_path),
+            target: qomicex_platform::LaunchTarget::MainClass {
+                main_class: main_class.clone(),
+                classpath,
+                program_args: split_command_line(&args),
+            },
+            jvm_args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            renderer_library: None,
+        })
+        .map(|exit| exit.code)
+        .unwrap_or(-1);
         if exit_code != 0 {
             return Err(Error::Params {
                 message: format!(
-                    "Processor执行失败，命令: {java_path} {command}\nExit code:{exit_code}"
+                    "Processor执行失败，命令: {java_path} {command_display}\nExit code:{exit_code}"
                 ),
                 source: None,
             });
@@ -625,11 +643,38 @@ pub(crate) fn main_jar_relative_path(version_dir_name: &str) -> String {
     format!("versions/{version_dir_name}/{version_dir_name}.jar")
 }
 
+/// 处理器 classpath：`cps` 已是 `;`/`:` 分隔的字符串，末尾追加 installer jar。
+fn processor_classpath(cps: &str, jar_path: &str) -> Vec<std::path::PathBuf> {
+    let separator = get_separator();
+    let mut classpath: Vec<std::path::PathBuf> = cps
+        .split(separator)
+        .filter(|part| !part.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    classpath.push(std::path::PathBuf::from(jar_path));
+    classpath
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::services::installers::installer::InstallerBase;
     use crate::util::command_line::split_command_line;
+
+    #[test]
+    fn processor_classpath_appends_installer_jar() {
+        let separator = get_separator();
+        let cps = format!("a{separator}b{separator}{separator}");
+        let paths = processor_classpath(&cps, "/installer.jar");
+        assert_eq!(
+            paths,
+            vec![
+                std::path::PathBuf::from("a"),
+                std::path::PathBuf::from("b"),
+                std::path::PathBuf::from("/installer.jar"),
+            ]
+        );
+    }
 
     fn base_with(game_dir: &str) -> ForgeInstallerBase {
         ForgeInstallerBase {

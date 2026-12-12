@@ -164,6 +164,37 @@ fn stop_game_process(pid: i32) -> bool {
     kill_tree(pid)
 }
 
+/// 同步运行一次 JVM（安装器/处理器），日志丢弃，只返回退出信息。
+///
+/// 安装器是阻塞调用，与迁移前的 `run_install_process` 一致。
+pub(crate) fn run_jvm_blocking(
+    plan: qomicex_platform::JvmLaunchPlan,
+) -> Result<qomicex_platform::ProcessExit, Error> {
+    let platform = qomicex_platform::Platform::current().map_err(|error| Error::Params {
+        message: format!("平台未初始化: {error}"),
+        source: None,
+    })?;
+    if !platform.jvm.supported() {
+        return Err(Error::Params {
+            message: "当前平台不支持 JVM 启动".to_string(),
+            source: None,
+        });
+    }
+    let sink: std::sync::Arc<dyn Fn(qomicex_platform::LogLine) + Send + Sync> =
+        std::sync::Arc::new(|_| {});
+    let handle = platform
+        .jvm
+        .launch(plan, sink)
+        .map_err(|error| Error::Params {
+            message: format!("启动安装进程失败: {error}"),
+            source: None,
+        })?;
+    handle.wait().map_err(|error| Error::Params {
+        message: format!("等待安装进程失败: {error}"),
+        source: None,
+    })
+}
+
 /// 游戏进程退出事件（供启动器后端崩溃检测：按 `pid` 关联实例，`code` 判定崩溃）。
 #[derive(Debug, Clone)]
 pub struct GameExitEvent {
@@ -399,7 +430,7 @@ impl LaunchExecutor {
         }
 
         let plan = qomicex_platform::JvmLaunchPlan {
-            java_home: Self::java_home_from_executable(&file_name),
+            java_home: crate::util::platform::java_home_from_executable(&file_name),
             target: qomicex_platform::LaunchTarget::MainClass {
                 main_class: split.main_class,
                 classpath: split.classpath,
@@ -450,20 +481,6 @@ impl LaunchExecutor {
             process_id,
             message: Some(format!("进程已启动: {process_id}")),
         })
-    }
-
-    /// 从 `java` 可执行文件路径反推 `java_home`（`.../bin/java` 的上两级）。
-    fn java_home_from_executable(java_path: &str) -> std::path::PathBuf {
-        let path = Path::new(java_path);
-        let is_java = path
-            .file_name()
-            .map(|name| name == "java" || name == "java.exe")
-            .unwrap_or(false);
-        let bin_dir = path.parent().filter(|_| is_java);
-        match bin_dir.and_then(Path::parent) {
-            Some(home) => home.to_path_buf(),
-            None => std::path::PathBuf::new(),
-        }
     }
 
     /// 有效游戏目录（源 LaunchAsync 开头对 `_gameDir` 的覆盖规则：
@@ -873,21 +890,18 @@ mod tests {
 
     #[test]
     fn java_home_is_derived_from_bin_java() {
+        use crate::util::platform::java_home_from_executable;
         #[cfg(windows)]
         {
-            let home = LaunchExecutor::java_home_from_executable(r"C:\Tools\jdk-21\bin\java.exe");
+            let home = java_home_from_executable(r"C:\Tools\jdk-21\bin\java.exe");
             assert_eq!(home, std::path::PathBuf::from(r"C:\Tools\jdk-21"));
         }
         #[cfg(unix)]
         {
-            let home = LaunchExecutor::java_home_from_executable("/usr/lib/jvm/java-21/bin/java");
+            let home = java_home_from_executable("/usr/lib/jvm/java-21/bin/java");
             assert_eq!(home, std::path::PathBuf::from("/usr/lib/jvm/java-21"));
         }
-        assert!(
-            LaunchExecutor::java_home_from_executable("java")
-                .as_os_str()
-                .is_empty()
-        );
+        assert!(java_home_from_executable("java").as_os_str().is_empty());
     }
 
     #[test]

@@ -113,6 +113,21 @@ pub fn get_temp_dir() -> PathBuf {
         .unwrap_or_else(|_| std::env::temp_dir())
 }
 
+/// 从 `java` 可执行文件路径反推 `java_home`（`.../bin/java` 的上两级）。
+/// 不是 `bin/java(.exe)` 形式时返回空，交给 PATH 上的 `java`。
+pub fn java_home_from_executable(java_path: &str) -> PathBuf {
+    let path = Path::new(java_path);
+    let is_java = path
+        .file_name()
+        .map(|name| name == "java" || name == "java.exe")
+        .unwrap_or(false);
+    let bin_dir = path.parent().filter(|_| is_java);
+    match bin_dir.and_then(Path::parent) {
+        Some(home) => home.to_path_buf(),
+        None => PathBuf::new(),
+    }
+}
+
 /// 获取版本目录（对应 PathHelper.GetVersionPath）：gameRoot/versions/versionId
 pub fn get_version_path(game_root: impl AsRef<Path>, version_id: &str) -> PathBuf {
     game_root.as_ref().join("versions").join(version_id)

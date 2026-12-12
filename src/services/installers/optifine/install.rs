@@ -40,9 +40,9 @@
 //! - ⚠️ UNMAPPED U1：源 RunInstallerAsync 的 `outputJarPath` 计算后从未使用（dead code）
 //!   → 省略（同 forge_base.rs U1 先例）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncBufReadExt;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -435,49 +435,58 @@ impl OptiFineInstaller {
         }
 
         // 源：`var arguments = $"-cp \"{installerPath}\" optifine.Patcher \"{clientJarPath}\"
-        //      \"{installerPath}\" \"{libPath}\"";` → argv 数组（引号仅为命令行分组语法）
-        let mut cmd = tokio::process::Command::new(java_path);
-        cmd.args([
-            "-cp",
-            installer_path,
-            "optifine.Patcher",
-            &client_jar_path,
-            installer_path,
-            &lib_path,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .current_dir(&self.game_dir);
-        // 源 `CreateNoWindow = true`（Windows 不创建控制台窗口；launch/process.rs 先例）
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        // 源 `process.Start()` 失败抛异常（Win32Exception）→ 传播
-        let mut child = cmd.spawn().map_err(|e| Error::Params {
-            message: format!("启动 OptiFine 安装进程失败（源 Process.Start 异常）: {e}"),
-            source: Some(Box::new(e)),
+        //      \"{installerPath}\" \"{libPath}\"";` → MainClass plan
+        let plan = qomicex_platform::JvmLaunchPlan {
+            java_home: crate::util::platform::java_home_from_executable(java_path),
+            target: qomicex_platform::LaunchTarget::MainClass {
+                main_class: "optifine.Patcher".to_string(),
+                classpath: vec![PathBuf::from(installer_path)],
+                program_args: vec![client_jar_path, installer_path.to_string(), lib_path],
+            },
+            jvm_args: Vec::new(),
+            env: Vec::new(),
+            cwd: Some(PathBuf::from(&self.game_dir)),
+            renderer_library: None,
+        };
+        let platform = qomicex_platform::Platform::current().map_err(|error| Error::Params {
+            message: format!("平台未初始化: {error}"),
+            source: None,
         })?;
-
-        // 源：`OutputDataReceived/ErrorDataReceived` 事件 → Trace.WriteLine（→ eprintln! 约定）；
-        //      空行丢弃（`if (!string.IsNullOrEmpty(e.Data))`）。必须读管道，否则子进程输出
-        //      缓冲满会阻塞（同 launch/process.rs forward_pipe 语义）
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        if let Some(pipe) = stdout_pipe {
-            let _ = tokio::spawn(forward_pipe_lines(pipe, true));
+        if !platform.jvm.supported() {
+            return Err(Error::Params {
+                message: "当前平台不支持 JVM 启动".to_string(),
+                source: None,
+            });
         }
-        if let Some(pipe) = stderr_pipe {
-            let _ = tokio::spawn(forward_pipe_lines(pipe, false));
-        }
+        let sink: Arc<dyn Fn(qomicex_platform::LogLine) + Send + Sync> =
+            Arc::new(|line| match line.stream {
+                qomicex_platform::LogStream::Stdout => {
+                    eprintln!("OptiFine安装输出: {}", line.text);
+                }
+                qomicex_platform::LogStream::Stderr => {
+                    eprintln!("OptiFine安装错误: {}", line.text);
+                }
+            });
+        let handle = platform
+            .jvm
+            .launch(plan, sink)
+            .map_err(|error| Error::Params {
+                message: format!("启动 OptiFine 安装进程失败: {error}"),
+                source: None,
+            })?;
 
         // 源：`await process.WaitForExitAsync(); return process.ExitCode == 0;`
-        let status = child.wait().await.map_err(|e| Error::Params {
-            message: format!("等待 OptiFine 安装进程失败: {e}"),
-            source: Some(Box::new(e)),
-        })?;
-        Ok(status.code() == Some(0))
+        let exit = tokio::task::spawn_blocking(move || handle.wait())
+            .await
+            .map_err(|error| Error::Params {
+                message: format!("等待 OptiFine 安装进程失败: {error}"),
+                source: None,
+            })?
+            .map_err(|error| Error::Params {
+                message: format!("等待 OptiFine 安装进程失败: {error}"),
+                source: None,
+            })?;
+        Ok(exit.success)
     }
 
     /// 清理临时安装包（源：`CleanupTempFiles`，private static）。
@@ -550,32 +559,6 @@ impl Installer for OptiFineInstaller {
     ) -> Result<Vec<MissFileData>, Error> {
         // 源：`Task.FromResult(new List<MissFileData>())`（恒空列表）
         Ok(Vec::new())
-    }
-}
-
-/// 逐行读取子进程管道并打印日志（源 `OutputDataReceived`/`ErrorDataReceived` 事件 +
-/// Trace.WriteLine → eprintln! 约定；空行丢弃，读错误/EOF 结束，不向外传播）。
-async fn forward_pipe_lines<R>(mut pipe: R, is_stdout: bool)
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut reader = tokio::io::BufReader::new(&mut pipe);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if !trimmed.is_empty() {
-                    if is_stdout {
-                        eprintln!("OptiFine安装输出: {trimmed}");
-                    } else {
-                        eprintln!("OptiFine安装错误: {trimmed}");
-                    }
-                }
-            }
-        }
     }
 }
 
