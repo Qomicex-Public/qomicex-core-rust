@@ -44,6 +44,48 @@ use crate::util::lib_helper::{
 };
 use crate::util::platform::{generate_uuid, get_separator};
 
+/// 拆分后的启动参数，供平台 `JvmHost` 构造 `JvmLaunchPlan`。
+pub(crate) struct SplitParams {
+    pub jvm_args: Vec<String>,
+    pub main_class: String,
+    pub classpath: Vec<PathBuf>,
+    pub game_args: Vec<String>,
+}
+
+/// 将拆分结果拼回完整 argv（与迁移前的 `select_params` 逐字一致）。
+fn combine_split(split: SplitParams) -> Vec<String> {
+    let mut params = split.jvm_args;
+    if !split.classpath.is_empty() {
+        params.push("-cp".to_string());
+        params.push(join_classpath(&split.classpath));
+    }
+    params.push(split.main_class);
+    params.extend(split.game_args);
+    params
+}
+
+fn join_classpath(classpath: &[PathBuf]) -> String {
+    let separator = get_separator();
+    classpath
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// `get_jvm_params` 会生成 `-cp ${classpath}`；拆出 classpath 字段后要移除这对参数，
+/// 由平台 `JvmHost` 统一追加，避免重复 `-cp`。
+fn strip_generated_classpath(args: &mut Vec<String>) {
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "-cp")
+        .filter(|index| args.get(index + 1).map(String::as_str) == Some("${classpath}"))
+    {
+        args.remove(index + 1);
+        args.remove(index);
+    }
+}
+
 /// 启动执行器（源：`internal sealed class LaunchExecutor : ILaunchExecutor`）
 /// 本文件承载参数组装方法；进程启动 / 原生库解压方法在 process.rs 的另一 impl 块
 pub(crate) struct LaunchExecutor {
@@ -112,19 +154,27 @@ impl LaunchExecutor {
     ///
     /// 返回 argv 数组而非整串：元素里带空格的参数（如 `-Dfoo=a b`）必须原样传递，
     /// 任何后续 `join` + 重新切词都会把它拆坏。
+    /// 对照用完整参数（测试校验拆分不改变顺序）；生产路径使用 `select_params_split`。
+    #[allow(dead_code)]
     pub(crate) fn select_params(&self, options: &LaunchOptions) -> Result<Vec<String>, Error> {
+        Ok(combine_split(self.select_params_split(options)?))
+    }
+
+    /// 拆分版参数组装：JVM 参数 / 主类 / classpath / 游戏参数。
+    ///
+    /// `select_params` 仍按同一顺序合并，保证桌面命令行逐字不变；平台
+    /// `JvmHost` 使用拆分结果构造 `JvmLaunchPlan`。
+    pub(crate) fn select_params_split(
+        &self,
+        options: &LaunchOptions,
+    ) -> Result<SplitParams, Error> {
         let game_dir = self.effective_game_dir(options);
-        let mut param_list: Vec<String> = Vec::new();
         let config = self.parse_game_json(&game_dir, &options.version)?;
 
-        // 拼接 JVM
-        param_list.extend(self.get_jvm_params(options)?);
-
-        // 拼接 mainClass
-        param_list.push(self.get_main_class(options)?);
-
-        // 拼接 Game 参数
-        param_list.extend(self.get_game_params(options)?);
+        let mut jvm_args = self.get_jvm_params(options)?;
+        strip_generated_classpath(&mut jvm_args);
+        let main_class = self.get_main_class(options)?;
+        let mut game_args = self.get_game_params(options)?;
 
         // 处理参数：获取 assetIndex（源 369-376 行；父版本为 null 时抛 ParamsException"获取AssetIndex错误"）
         let mut assets_index = config.asset_index_id.clone().unwrap_or_default();
@@ -267,6 +317,17 @@ impl LaunchExecutor {
         }
         cp_libs_str.push_str(&main_jar_path);
 
+        // 平台 JvmHost 需要独立路径列表；顺序与 cp_libs_str 一致（库在前、主 jar 最后）。
+        let mut classpath: Vec<PathBuf> = cp_libs
+            .iter()
+            .map(|cp| {
+                Path::new(&game_dir)
+                    .join("libraries")
+                    .join(maven_to_path(&cp.name))
+            })
+            .collect();
+        classpath.push(PathBuf::from(&main_jar_path));
+
         // 处理版本隔离路径（源 430-439 行）
         let game_version_dir = if options.version_isolation {
             Path::new(&game_dir)
@@ -280,22 +341,23 @@ impl LaunchExecutor {
 
         // 处理 OptiFine 与 Forge 兼容（源 441-457 行）：移除 tweaker 及其前一参数，
         // 追加 --tweakClass 形式（若同时含两者，仅第一个分支生效，与源一致）
-        if let Some(index) = param_list
+        // 拆分后 tweaker 只可能来自游戏参数（minecraftArguments / game 数组）。
+        if let Some(index) = game_args
             .iter()
             .position(|p| p == "optifine.OptiFineTweaker")
         {
-            param_list.remove(index);
-            param_list.remove(index - 1);
-            param_list.push("--tweakClass".to_string());
-            param_list.push("optifine.OptiFineTweaker".to_string());
-        } else if let Some(index) = param_list
+            game_args.remove(index);
+            game_args.remove(index - 1);
+            game_args.push("--tweakClass".to_string());
+            game_args.push("optifine.OptiFineTweaker".to_string());
+        } else if let Some(index) = game_args
             .iter()
             .position(|p| p == "optifine.OptiFineForgeTweaker")
         {
-            param_list.remove(index);
-            param_list.remove(index - 1);
-            param_list.push("--tweakClass".to_string());
-            param_list.push("optifine.OptiFineForgeTweaker".to_string());
+            game_args.remove(index);
+            game_args.remove(index - 1);
+            game_args.push("--tweakClass".to_string());
+            game_args.push("optifine.OptiFineForgeTweaker".to_string());
         }
 
         // 替换参数（源 459-480 行，令牌与顺序逐字保留）。
@@ -379,13 +441,22 @@ impl LaunchExecutor {
                 )
         };
 
-        for param in &mut param_list {
+        for param in &mut jvm_args {
             *param = replace_tokens(param);
         }
-        // 旧流程靠 split_command_line 丢弃空段；直接传 argv 时在这里同等处理。
-        param_list.retain(|param| !param.is_empty());
+        for param in &mut game_args {
+            *param = replace_tokens(param);
+        }
+        let main_class = replace_tokens(&main_class);
+        jvm_args.retain(|param| !param.is_empty());
+        game_args.retain(|param| !param.is_empty());
 
-        Ok(param_list)
+        Ok(SplitParams {
+            jvm_args,
+            main_class,
+            classpath,
+            game_args,
+        })
     }
 
     /// 获取 classpath 库列表（源：GetClassPath，484-519 行）
@@ -976,7 +1047,7 @@ fn windows_major_version() -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchExecutor, apply_max_memory};
+    use super::{LaunchExecutor, apply_max_memory, combine_split};
 
     #[test]
     fn appends_max_memory_when_json_has_none() {
@@ -1184,8 +1255,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 宿主自带 GC 参数时不能再加 G1，否则 JVM 报
-    /// "Multiple garbage collectors selected" 直接启动失败。
+    /// 拆分后的四段重新拼接必须与完整 argv 完全一致（迁移 JvmHost 的行为基线）。
+    #[test]
+    fn split_params_recombine_to_same_argv() {
+        let dir = std::env::temp_dir().join(format!(
+            "qomicex-jvm-split-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let version_dir = dir.join("versions").join("1.20.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.20.1.json"),
+            r#"{"id":"1.20.1","type":"release","mainClass":"net.minecraft.client.main.Main",
+                "releaseTime":"2023-06-12T00:00:00+00:00","time":"2023-06-12T00:00:00+00:00",
+                "arguments":{"jvm":[],"game":["--username","${auth_player_name}"]},"assetIndex":{"id":"1","sha1":"","size":0,"totalSize":0,"url":""},"libraries":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(version_dir.join("1.20.1.jar"), b"").unwrap();
+
+        let executor =
+            LaunchExecutor::new("Qomicex".to_string(), dir.to_string_lossy().into_owned());
+        let options = crate::models::launch::LaunchOptions {
+            version: "1.20.1".to_string(),
+            ..Default::default()
+        };
+
+        let full = executor.select_params(&options).unwrap();
+        let split = executor.select_params_split(&options).unwrap();
+        assert!(
+            split
+                .classpath
+                .iter()
+                .any(|path| path.ends_with("1.20.1.jar"))
+        );
+        assert_eq!(full, combine_split(split));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn extra_gc_args_replace_default_g1() {
         let dir = std::env::temp_dir().join(format!(

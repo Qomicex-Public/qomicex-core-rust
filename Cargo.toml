@@ -11,7 +11,7 @@ repository = "https://github.com/Qomicex-Public/qomicex-core-rust"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
-qomicex-platform = { git = "https://github.com/Qomicex-Public/Qomicex.Platform", rev = "c4cdbc081c30615a6d852c4259a6b059536e63ed" }
+qomicex-platform = { git = "https://github.com/Qomicex-Public/Qomicex.Platform", rev = "47d324a6a77a32edf970d9c431292f6dba5688c3" }
 jni = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
