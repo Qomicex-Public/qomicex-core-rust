@@ -89,6 +89,8 @@ impl ServerManager {
     /// 本实现用 std::net::UdpSocket 同步镜像（不依赖 tokio runtime）：每次 recv 前
     /// 设置 `read_timeout = 剩余时间`，超时后退出（源为取消令牌到点即停，粒度差异见日志）。
     pub(crate) fn discover_lan_servers(&self, timeout: Duration) -> Vec<LanServerEntry> {
+        // Android 需要 MulticastLock 才能收到多播；桌面实现返回 None。
+        let _multicast_lock = multicast_lock();
         let mut entries: Vec<LanServerEntry> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -153,6 +155,8 @@ impl ServerManager {
         let ct = ct.clone();
 
         tokio::spawn(async move {
+            // Android 需要 MulticastLock 才能收到多播；桌面实现返回 None。
+            let _multicast_lock = multicast_lock();
             // 源：CreateLanDiscoveryClient 失败 → yield break（空流）
             let socket = match create_lan_discovery_client().await {
                 Ok(s) => s,
@@ -332,7 +336,10 @@ pub(crate) async fn resolve_srv_internal(
 fn get_dns_servers() -> Vec<SocketAddr> {
     let mut servers: Vec<SocketAddr> = Vec::new();
 
-    for addr in system_dns_addresses() {
+    let system_dns = qomicex_platform::Platform::current()
+        .map(|platform| platform.network.system_dns())
+        .unwrap_or_default();
+    for addr in system_dns {
         let endpoint = SocketAddr::new(addr, DNS_PORT);
         if !servers.contains(&endpoint) {
             servers.push(endpoint);
@@ -347,109 +354,11 @@ fn get_dns_servers() -> Vec<SocketAddr> {
     servers
 }
 
-/// 系统 DNS 地址枚举（平台分支）
-#[cfg(target_os = "windows")]
-fn system_dns_addresses() -> Vec<IpAddr> {
-    // TD-2：优先读注册表（对应 .NET NetworkInterface.DnsAddresses 的底层数据源），
-    // 失败回退 ipconfig /all 解析（locale 脆弱，仅作兜底）。
-    let reg = windows_dns_from_registry();
-    if !reg.is_empty() {
-        return reg;
-    }
-    let output = match std::process::Command::new("ipconfig").arg("/all").output() {
-        Ok(o) => o.stdout,
-        Err(_) => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&output);
-    let mut addresses: Vec<IpAddr> = Vec::new();
-    for line in text.lines() {
-        let mut candidates: Vec<String> = Vec::new();
-        if line.contains("DNS") {
-            if let Some(sep) = line.rfind(": ") {
-                let rest = line[sep + 2..].replace(',', " ");
-                candidates.extend(rest.split_whitespace().map(|s| s.to_string()));
-            }
-        } else {
-            let rest = line.replace(',', " ");
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() == 1 {
-                candidates.push(tokens[0].to_string());
-            }
-        }
-        for token in &candidates {
-            if let Ok(ip) = token.parse::<IpAddr>() {
-                if !addresses.contains(&ip) {
-                    addresses.push(ip);
-                }
-            }
-        }
-    }
-    addresses
-}
-
-/// Windows 注册表 DNS 读取（TD-2：HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\
-/// Interfaces 下各网卡的 NameServer / DhcpNameServer，对应 .NET DnsAddresses 数据源；
-/// 与系统语言无关，无 locale 脆弱性）
-#[cfg(target_os = "windows")]
-fn windows_dns_from_registry() -> Vec<IpAddr> {
-    use winreg::RegKey;
-    use winreg::enums::HKEY_LOCAL_MACHINE;
-
-    let mut addresses: Vec<IpAddr> = Vec::new();
-    let hklm = match RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces")
-    {
-        Ok(key) => key,
-        Err(_) => return addresses,
-    };
-    for subkey_name in key_names(&hklm) {
-        if let Ok(iface) = hklm.open_subkey(&subkey_name) {
-            for value_name in ["NameServer", "DhcpNameServer"] {
-                if let Ok(text) = iface.get_value::<String, _>(value_name) {
-                    for token in text.split(|c: char| c == ',' || c.is_whitespace()) {
-                        if let Ok(ip) = token.trim().parse::<IpAddr>() {
-                            if !addresses.contains(&ip) {
-                                addresses.push(ip);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    addresses
-}
-
-/// 枚举注册表子键名（winreg 的 enum_keys 迭代器辅助）
-#[cfg(target_os = "windows")]
-fn key_names(key: &winreg::RegKey) -> Vec<String> {
-    key.enum_keys()
-        .map(|r| r.map(|s| s.to_string()))
-        .filter_map(Result::ok)
-        .collect()
-}
-
-/// 系统 DNS 地址枚举（Linux/Android/macOS：/etc/resolv.conf）
-#[cfg(not(target_os = "windows"))]
-fn system_dns_addresses() -> Vec<IpAddr> {
-    let mut addresses: Vec<IpAddr> = Vec::new();
-
-    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
-        for line in content.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("nameserver") {
-                if let Some(token) = rest.split_whitespace().next() {
-                    if let Ok(ip) = token.parse::<IpAddr>() {
-                        if !addresses.contains(&ip) {
-                            addresses.push(ip);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    addresses
+/// Android 需要 MulticastLock 才能收到多播；桌面实现返回 None。
+fn multicast_lock() -> Option<Box<dyn qomicex_platform::MulticastGuard>> {
+    qomicex_platform::Platform::current()
+        .ok()
+        .and_then(|platform| platform.network.acquire_multicast_lock())
 }
 
 /// 构建 DNS 查询报文（源：BuildDnsQuery，二进制布局逐字）。
