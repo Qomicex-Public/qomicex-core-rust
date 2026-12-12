@@ -14,11 +14,12 @@
 //! - `Search` → `search`；`SearchQuick` → `search_quick`；`SearchDeep` → `search_deep`
 //! - `SearchCustom` → `search_custom`；`ProcessResults` → `process_results`
 //! - `BreadthFirstSearch` → `breadth_first_search`；`ShouldExclude` → `should_exclude`
-//! - `SearchEnvironmentVariables` / `SearchRegistry` / `SearchHighPriorityPaths` /
-//!   `SearchMinecraftRuntime` / `SearchPathEnvironment` → 同名 snake_case
+//! - `SearchMinecraftRuntime` → `search_minecraft_runtime`
+//! - 环境变量 / 注册表 / 高优先级路径 / PATH 改由 `qomicex-platform` 的
+//!   `JavaEnvironment::candidates()` 统一提供（来源标签见 `search_platform_candidates`）
 //! - `AddJavaIfValid` / `GetJavaInfo` / `GetNormalizedMajorVersion` /
 //!   `TryGetVersionFromCommand` / `GetJavaExecutablePath` / `GetValidDrives` → 同名 snake_case
-//! - 常量：`ExcludedPaths` / `HighPriorityPaths` / `LinuxPaths` / `MacOSPaths` → 同名静态
+//! - 常量：`ExcludedPaths` → `EXCLUDED_PATHS`
 //!
 //! 关键移植决策：
 //! - 并发：`Parallel.ForEach(MaxDegreeOfParallelism = 4)` → `for_each_parallel`
@@ -26,7 +27,7 @@
 //!   `Mutex<Vec<JavaResult>>`；`ConcurrentDictionary<string,bool>` → `Mutex<HashSet<String>>`
 //! - `Path.GetFullPath` → util/platform.rs 的 `normalize_path`（词法折叠、分隔符统一 '/'）
 //! - `Trace.WriteLine` → `eprintln!`（项目既有约定，见 util/file_helper.rs）
-//! - 注册表：零依赖 `reg query` 命令方案（主控决策，见 `search_registry` 文档）
+//! - 注册表 / 环境变量 / PATH 等系统级来源不做本地枚举，透传 `qomicex-platform`
 //! - `search` 为同步实现（源 Task.FromResult 纯同步）；trait 的 async 包装由 facade 后置
 
 use std::collections::{HashSet, VecDeque};
@@ -112,132 +113,6 @@ static EXCLUDED_PATHS: LazyLock<HashSet<String>> = LazyLock::new(|| {
     .collect()
 });
 
-/// Windows 高优先级路径（源：`HighPriorityPaths` 惰性属性，基于 SpecialFolder 组合）。
-/// C# `Environment.GetFolderPath` 失败返回空串 → `Path.Combine("", "Java")` = 相对路径 "Java"；
-/// 此处 env 缺失时 `unwrap_or_default()` 同语义保留。
-static HIGH_PRIORITY_PATHS: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let pf = env_dir("ProgramFiles");
-    let pf86 = env_dir("ProgramFiles(x86)");
-    let local_app_data = env_dir("LOCALAPPDATA");
-    let app_data = env_dir("APPDATA");
-    let user_profile = env_user_profile();
-    let common_app_data = env_dir("ProgramData");
-    let system_drive = system_drive_root();
-    vec![
-        join_path(&pf, "Java"),
-        join_path(&pf, "Eclipse Adoptium"),
-        join_path(&pf, "Eclipse Foundation"),
-        join_path(&pf, "Amazon Corretto"),
-        join_path(&join_path(&pf, "Microsoft"), "jdk"),
-        join_path(&pf, "BellSoft"),
-        join_path(&pf, "Semeru"),
-        join_path(&pf, "Zulu"),
-        join_path(&pf, "SapMachine"),
-        join_path(&pf, "RedHat"),
-        join_path(&pf, "ojdkbuild"),
-        join_path(&pf, "GraalVM"),
-        join_path(&pf, "Liberica"),
-        join_path(&pf, "Temurin"),
-        join_path(&pf86, "Java"),
-        join_path(&pf86, "Eclipse Adoptium"),
-        join_path(&local_app_data, "JetBrains"),
-        join_path(&pf, "JetBrains"),
-        join_path(&pf, "Android"),
-        join_path(&system_drive, "Android"),
-        join_path(&user_profile, ".jdks"),
-        join_path(&join_path(&local_app_data, "Programs"), "Java"),
-        join_path(&join_path(&user_profile, "scoop"), "apps"),
-        join_path(&join_path(&system_drive, "tools"), "java"),
-        join_path(&join_path(&common_app_data, "chocolatey"), "lib"),
-        // 官方 Minecraft 启动器自带 runtime（%APPDATA%\.minecraft\runtime\{版本}\bin\java.exe）
-        join_path(&app_data, ".minecraft/runtime"),
-    ]
-});
-
-/// Linux 高优先级路径（源：`LinuxPaths` 静态字段，逐字保留）。
-static LINUX_PATHS: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let home = env_user_profile();
-    vec![
-        "/usr/lib/jvm".to_string(),
-        "/usr/java".to_string(),
-        "/opt/java".to_string(),
-        "/usr/local/java".to_string(),
-        "/snap".to_string(),
-        "/var/snap".to_string(),
-        join_path(&home, ".sdkman/candidates/java"),
-        join_path(&home, ".jabba/jdk"),
-        join_path(&home, ".asdf/installs/java"),
-        join_path(&home, ".jenv/versions"),
-        "/usr/lib64/jvm".to_string(),
-        "/usr/local/lib/jvm".to_string(),
-        "/opt/jdk".to_string(),
-        "/opt/jre".to_string(),
-        "/usr/local/jdk".to_string(),
-        "/usr/local/jre".to_string(),
-    ]
-});
-
-/// macOS 高优先级路径（源：`MacOSPaths` 静态字段 + 平台适配增补）。
-static MACOS_PATHS: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let home = env_user_profile();
-    vec![
-        "/Library/Java/JavaVirtualMachines".to_string(),
-        // 用户级 JVM 标准安装位（macOS 官方 java_home 也枚举此处）
-        join_path(&home, "Library/Java/JavaVirtualMachines"),
-        "/System/Library/Java/JavaVirtualMachines".to_string(),
-        "/opt/homebrew/opt".to_string(),
-        "/usr/local/opt".to_string(),
-        join_path(&home, ".sdkman/candidates/java"),
-        join_path(&home, ".jabba/jdk"),
-        join_path(&home, ".asdf/installs/java"),
-        join_path(&home, ".jenv/versions"),
-        "/usr/local/Cellar/openjdk".to_string(),
-        "/opt/local/Library/Java".to_string(),
-        "/usr/libexec/java_home".to_string(),
-    ]
-});
-
-/// 环境变量读取（C# `Environment.GetFolderPath` 的对应物：缺失 → 空串）。
-fn env_dir(name: &str) -> String {
-    std::env::var_os(name)
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// 用户目录：Windows 取 USERPROFILE，Unix 取 HOME（对应 SpecialFolder.UserProfile）。
-fn env_user_profile() -> String {
-    if cfg!(windows) {
-        env_dir("USERPROFILE")
-    } else {
-        env_dir("HOME")
-    }
-}
-
-/// 系统盘根目录（对应 C# `Path.GetPathRoot(SpecialFolder.System) ?? @"C:\"`）：
-/// SystemRoot（C:\Windows）取盘符前缀 → "C:\"。
-fn system_drive_root() -> String {
-    #[cfg(windows)]
-    {
-        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        let s = system_root.to_string_lossy();
-        if s.len() >= 2 && s.as_bytes()[1] == b':' {
-            format!("{}\\", &s[..2])
-        } else {
-            "C:\\".to_string()
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        "C:\\".to_string()
-    }
-}
-
-/// 路径拼接（对应 `Path.Combine`；base 为空时结果为相对路径，语义同 C#）。
-fn join_path(base: &str, sub: &str) -> String {
-    Path::new(base).join(sub).to_string_lossy().into_owned()
-}
-
 /// Java 扫描器（源：`JavaProvider` 的扫描职责拆分）。
 ///
 /// `#[allow(dead_code)]`：facade 组合（api/java.rs 的 JavaProvider trait 实现）
@@ -297,30 +172,19 @@ impl JavaScanner {
 
     /// 快速搜索（源：`SearchQuick`）。
     ///
-    /// 各扫描源调用顺序逐字保留：
-    /// 环境变量（JAVA_HOME/JDK_HOME/JRE_HOME）→ 注册表（仅 Windows）→
-    /// 高优先级路径（按 OS 选路径表）→ Minecraft runtime（GameDir 非空时）→ PATH。
+    /// 平台候选（环境变量 / 注册表 / 高优先级目录 / macOS java_home / PATH）由
+    /// `qomicex-platform` 统一提供，之后补 Minecraft runtime（GameDir 非空时）。
     fn search_quick(&self, options: &JavaSearchOptions) -> Vec<JavaResult> {
         let results: Mutex<Vec<JavaResult>> = Mutex::new(Vec::new());
         let discovered_paths: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
 
-        search_environment_variables(&results, &discovered_paths, options);
-
-        if cfg!(windows) {
-            search_registry(&results, &discovered_paths, options);
-        }
-
-        search_high_priority_paths(&results, &discovered_paths, options);
-
-        search_macos_java_home(&results, &discovered_paths, options);
+        search_platform_candidates(&results, &discovered_paths, options);
 
         if let Some(game_dir) = options.game_dir.as_deref() {
             if !game_dir.is_empty() {
                 search_minecraft_runtime(game_dir, &results, &discovered_paths, options);
             }
         }
-
-        search_path_environment(&results, &discovered_paths, options);
 
         process_results(&results.into_inner().unwrap(), options)
     }
@@ -343,7 +207,12 @@ impl JavaScanner {
             results.lock().unwrap().push(java);
         }
 
-        let drives = get_valid_drives(options.include_network_drives);
+        // Android 全盘 BFS 只会得到成片的 EACCES，且 Java 由 Bundled 候选覆盖。
+        let drives = if cfg!(target_os = "android") {
+            Vec::new()
+        } else {
+            get_valid_drives(options.include_network_drives)
+        };
         for_each_parallel(&drives, |drive| {
             breadth_first_search(drive, &results, &discovered_paths, options, &EXCLUDED_PATHS);
         });
@@ -524,282 +393,35 @@ fn is_unix_virtual_fs(full_path: &str) -> bool {
     })
 }
 
-/// 环境变量扫描（源：`SearchEnvironmentVariables`）：JAVA_HOME / JDK_HOME / JRE_HOME，
-/// 目录存在 → 探测 java 可执行文件 → AddJavaIfValid（discoveredBy = 变量名）。
-fn search_environment_variables(
+/// 平台候选扫描：环境变量 / 注册表 / 高优先级目录 / macOS java_home / PATH
+/// 由 `qomicex-platform` 枚举并解析到 `bin/java`，这里只做校验与来源映射。
+fn search_platform_candidates(
     results: &Mutex<Vec<JavaResult>>,
     discovered_paths: &Mutex<HashSet<String>>,
     options: &JavaSearchOptions,
 ) {
-    for env_var in ["JAVA_HOME", "JDK_HOME", "JRE_HOME"] {
-        let Some(path) = std::env::var_os(env_var) else {
-            continue;
-        };
-        let path = path.to_string_lossy();
-        if !path.is_empty() && Path::new(path.as_ref()).is_dir() {
-            if let Some(java_path) = get_java_executable_path(path.as_ref()) {
-                add_java_if_valid(&java_path, results, discovered_paths, options, env_var);
-            }
-        }
-    }
-}
-
-/// Windows 注册表扫描（源：`SearchRegistry`，[SupportedOSPlatform("windows")] → cfg(windows)）。
-///
-/// ⚠️ 移植方案（主控决策）：Rust 无内置注册表 API，采用零依赖 `reg query` 命令
-/// （std::process::Command）解析输出，不引入 winreg crate。
-/// 逻辑结构逐字保留：16 个键路径 + 子键枚举 + JavaHome 值读取 + GetJavaExecutablePath 校验。
-///
-/// 注意：任务描述提及"HKLM/HKCU 的…路径"，但提供源码仅查询
-/// `Registry.LocalMachine.OpenSubKey`（HKLM）→ 按源码实现 HKLM-only；
-/// 如需 HKCU 需主控确认（16 键路径可复用于任何根键）。
-///
-/// ⚠️ 限制：reg 输出按系统 OEM 代码页编码（中文系统为 GBK），非 ASCII（CJK）路径
-/// 经 from_utf8_lossy 会乱码 → 常规 Program Files 安装不受影响；
-/// 修复需引入 winreg crate（主控决策）。
-#[cfg(windows)]
-fn search_registry(
-    results: &Mutex<Vec<JavaResult>>,
-    discovered_paths: &Mutex<HashSet<String>>,
-    options: &JavaSearchOptions,
-) {
-    const REGISTRY_KEYS: &[&str] = &[
-        r"SOFTWARE\JavaSoft\Java Runtime Environment",
-        r"SOFTWARE\JavaSoft\Java Development Kit",
-        r"SOFTWARE\JavaSoft\JDK",
-        r"SOFTWARE\WOW6432Node\JavaSoft\Java Runtime Environment",
-        r"SOFTWARE\WOW6432Node\JavaSoft\Java Development Kit",
-        r"SOFTWARE\WOW6432Node\JavaSoft\JDK",
-        r"SOFTWARE\Eclipse Adoptium\JDK",
-        r"SOFTWARE\Eclipse Adoptium\JRE",
-        r"SOFTWARE\Microsoft\JDK",
-        r"SOFTWARE\Amazon\Corretto",
-        r"SOFTWARE\BellSoft\Liberica",
-        r"SOFTWARE\Azul Systems\Zulu",
-        r"SOFTWARE\AdoptOpenJDK\JDK",
-        r"SOFTWARE\AdoptOpenJDK\JRE",
-        r"SOFTWARE\Semeru\JDK",
-        r"SOFTWARE\Semeru\JRE",
-    ];
-
-    for key_path in REGISTRY_KEYS {
-        let Some(sub_keys) = reg_query_subkeys(key_path) else {
-            continue; // 键不存在 → 源 OpenSubKey 返回 null → continue
-        };
-        for sub_key in sub_keys {
-            let Some(java_home) = reg_query_value(key_path, &sub_key, "JavaHome") else {
-                continue; // 值缺失 → 源 GetValue 返回 null → continue
-            };
-            if !java_home.is_empty() && Path::new(&java_home).is_dir() {
-                if let Some(java_path) = get_java_executable_path(&java_home) {
-                    add_java_if_valid(
-                        &java_path,
-                        results,
-                        discovered_paths,
-                        options,
-                        &format!("Registry:{key_path}"),
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// 非 Windows 空实现（源：[SupportedOSPlatform("windows")] 属性语义）。
-#[cfg(not(windows))]
-fn search_registry(
-    _results: &Mutex<Vec<JavaResult>>,
-    _discovered_paths: &Mutex<HashSet<String>>,
-    _options: &JavaSearchOptions,
-) {
-}
-
-/// `reg query` 列出键的子键名（对应 `OpenSubKey` + `GetSubKeyNames`）。
-///
-/// 无 `/v` 时输出键路径首行 + 子键行（仅名字）+ 值条目行（含 REG_* 类型标记）：
-/// ```text
-/// HKEY_LOCAL_MACHINE\SOFTWARE\JavaSoft\JDK
-///     jdk-17.0.1    REG_SZ    17
-/// ```
-/// 解析：首行之后，不含 REG_* 类型标记、非 "(default)" 的行视为子键名。
-/// 退出码 0 = 成功；1 = ERROR_FILE_NOT_FOUND（键不存在，静默 = 源 OpenSubKey null）；
-/// 其余退出码 → eprintln（对应源 Trace.WriteLine 异常路径）。
-#[cfg(windows)]
-fn reg_query_subkeys(key_path: &str) -> Option<Vec<String>> {
-    let full_key = format!(r"HKLM\{key_path}");
-    let output = std::process::Command::new("reg")
-        .arg("query")
-        .arg(&full_key)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        if output.status.code() != Some(1) {
-            eprintln!(
-                "读取注册表 {full_key} 失败: reg query 退出码 {:?}",
-                output.status.code()
-            );
-        }
-        return None;
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut subkeys = Vec::new();
-    for line in text.lines().skip(1) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('(') {
-            continue; // 空行 / "(default)" 等值条目
-        }
-        if trimmed.contains("REG_SZ")
-            || trimmed.contains("REG_EXPAND_SZ")
-            || trimmed.contains("REG_DWORD")
-            || trimmed.contains("REG_QWORD")
-            || trimmed.contains("REG_BINARY")
-            || trimmed.contains("REG_MULTI_SZ")
-            || trimmed.contains("REG_NONE")
-        {
-            continue; // 值条目（含类型标记）
-        }
-        subkeys.push(trimmed.to_string());
-    }
-    Some(subkeys)
-}
-
-/// `reg query ... /v JavaHome` 读取字符串值（对应 `subKey.GetValue("JavaHome")?.ToString()`）。
-///
-/// 输出行形如 `    JavaHome    REG_SZ    C:\Program Files\Java\jdk-17`——
-/// 数据可能含空格 → 取类型标记之后的全部内容，再去掉两端引号。
-#[cfg(windows)]
-fn reg_query_value(key_path: &str, sub_key: &str, value_name: &str) -> Option<String> {
-    let full_key = format!(r"HKLM\{key_path}\{sub_key}");
-    let output = std::process::Command::new("reg")
-        .arg("query")
-        .arg(&full_key)
-        .arg("/v")
-        .arg(value_name)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        if output.status.code() != Some(1) {
-            eprintln!(
-                "读取注册表 {full_key} 失败: reg query 退出码 {:?}",
-                output.status.code()
-            );
-        }
-        return None;
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let mut parts = line.trim().split_whitespace();
-        let Some(name) = parts.next() else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case(value_name) {
-            continue;
-        }
-        let Some(r#type) = parts.next() else {
-            continue;
-        };
-        if !r#type.starts_with("REG_") {
-            continue;
-        }
-        let data = parts.collect::<Vec<_>>().join(" ");
-        if data.is_empty() {
-            continue;
-        }
-        return Some(data.trim_matches('"').to_string());
-    }
-    None
-}
-
-/// 高优先级路径扫描（源：`SearchHighPriorityPaths`）：按 OS 选路径表，
-/// 并行（4 worker）探测每个基路径下的一级子目录。
-fn search_high_priority_paths(
-    results: &Mutex<Vec<JavaResult>>,
-    discovered_paths: &Mutex<HashSet<String>>,
-    options: &JavaSearchOptions,
-) {
-    let paths: &[String] = if cfg!(windows) {
-        &HIGH_PRIORITY_PATHS
-    } else if cfg!(any(target_os = "linux", target_os = "android")) {
-        &LINUX_PATHS
-    } else if cfg!(target_os = "macos") {
-        &MACOS_PATHS
-    } else {
+    let Some(platform) = qomicex_platform::Platform::current().ok() else {
         return;
     };
-
-    for_each_parallel(paths, |base_path| {
-        if !Path::new(base_path).is_dir() {
-            return;
-        }
-
-        let Ok(entries) = std::fs::read_dir(base_path) else {
-            eprintln!("扫描高优先级路径 {base_path} 失败: 读取目录失败");
-            return;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
+    for candidate in platform.java.candidates() {
+        let label = match &candidate.source {
+            qomicex_platform::JavaCandidateSource::Env(name) => name.clone(),
+            qomicex_platform::JavaCandidateSource::Registry(key) => format!("Registry:{key}"),
+            qomicex_platform::JavaCandidateSource::HighPriority(base) => {
+                format!("HighPriority:{base}")
             }
-            let dir = entry.path().to_string_lossy().into_owned();
-            if let Some(java_path) = get_java_executable_path(&dir) {
-                add_java_if_valid(
-                    &java_path,
-                    results,
-                    discovered_paths,
-                    options,
-                    &format!("HighPriority:{base_path}"),
-                );
-            }
-        }
-    });
-}
-
-/// macOS 官方 JVM 枚举（`/usr/libexec/java_home -V`）。
-///
-/// 平台适配新增（非源逻辑）：macOS 上替代全盘 BFS 的发现手段——java_home
-/// 由系统维护 JVM 注册表，能发现非标准位置的注册项。注意枚举结果输出到
-/// **stderr**（stdout 为空）；每行末段为 Home 路径。无 JVM 时输出提示文本，
-/// 经 starts_with('/') + is_dir 过滤后自然跳过。路径含空格时末段解析不完整
-/// → is_dir 校验失败跳过，不误报（JVM Home 含空格非标准布局，可接受）。
-#[cfg(target_os = "macos")]
-fn search_macos_java_home(
-    results: &Mutex<Vec<JavaResult>>,
-    discovered_paths: &Mutex<HashSet<String>>,
-    options: &JavaSearchOptions,
-) {
-    let Ok(output) = std::process::Command::new("/usr/libexec/java_home")
-        .arg("-V")
-        .output()
-    else {
-        return;
-    };
-
-    let text = String::from_utf8_lossy(&output.stderr);
-    for line in text.lines() {
-        let Some(path) = line.rsplit(' ').next() else {
-            continue;
+            qomicex_platform::JavaCandidateSource::JavaHome => "JavaHome".to_string(),
+            qomicex_platform::JavaCandidateSource::Path => "PATH".to_string(),
+            qomicex_platform::JavaCandidateSource::Bundled => "Bundled".to_string(),
         };
-        if !path.starts_with('/') || !Path::new(path).is_dir() {
-            continue;
-        }
-        if let Some(java_path) = get_java_executable_path(path) {
-            add_java_if_valid(&java_path, results, discovered_paths, options, "JavaHome");
-        }
+        add_java_if_valid(
+            &candidate.java_path.to_string_lossy(),
+            results,
+            discovered_paths,
+            options,
+            &label,
+        );
     }
-}
-
-/// 非 macOS 空实现（同 `search_registry` 的平台属性语义）。
-#[cfg(not(target_os = "macos"))]
-fn search_macos_java_home(
-    _results: &Mutex<Vec<JavaResult>>,
-    _discovered_paths: &Mutex<HashSet<String>>,
-    _options: &JavaSearchOptions,
-) {
 }
 
 /// Minecraft runtime 扫描（源：`SearchMinecraftRuntime`）：
@@ -847,61 +469,6 @@ fn search_minecraft_runtime(
                     options,
                     "MinecraftRuntime",
                 );
-            }
-        }
-    });
-}
-
-/// PATH 环境扫描（源：`SearchPathEnvironment`）：PATH 按平台分隔符拆分
-/// （Windows ';'，其余 ':'），并行（4 worker）探测每个条目。
-///
-/// bug-for-bug：源在 `EndsWith("bin")` 分支中 `Path.Combine(fullPath, javaName)`
-/// 用的是 **fullPath 而非 parentDir**（与上一分支同路径，File.Exists 必然为 false，
-/// 实为死代码）；parentDir 仅参与非空检查。逐字保留该行为。
-fn search_path_environment(
-    results: &Mutex<Vec<JavaResult>>,
-    discovered_paths: &Mutex<HashSet<String>>,
-    options: &JavaSearchOptions,
-) {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return;
-    };
-    let path_var = path_var.to_string_lossy();
-    if path_var.is_empty() {
-        return;
-    }
-
-    let separator = if cfg!(windows) { ';' } else { ':' };
-    let paths: Vec<String> = path_var.split(separator).map(str::to_string).collect();
-
-    for_each_parallel(&paths, |path_entry| {
-        if path_entry.trim().is_empty() || !Path::new(path_entry).is_dir() {
-            return;
-        }
-
-        let full_path = normalize_path(path_entry);
-        let java_name = if cfg!(windows) { "java.exe" } else { "java" };
-        let java_path = Path::new(&full_path).join(java_name);
-        let java_path_str = java_path.to_string_lossy().into_owned();
-
-        if java_path.is_file() {
-            add_java_if_valid(&java_path_str, results, discovered_paths, options, "PATH");
-        } else if full_path.to_lowercase().ends_with("bin") {
-            let parent_dir = Path::new(&full_path).parent();
-            if let Some(parent_dir) = parent_dir {
-                let parent_dir = parent_dir.to_string_lossy();
-                if !parent_dir.is_empty() {
-                    let parent_java_path = Path::new(&full_path).join(java_name);
-                    if parent_java_path.is_file() {
-                        add_java_if_valid(
-                            &parent_java_path.to_string_lossy(),
-                            results,
-                            discovered_paths,
-                            options,
-                            "PATH",
-                        );
-                    }
-                }
             }
         }
     });
@@ -1318,7 +885,7 @@ fn get_java_executable_path(java_home: &str) -> Option<String> {
 /// - **macOS：不返回全盘根**（平台适配决策，见 ADR）：BFS 从 `/` 遍历会触碰
 ///   TCC 保护目录（Desktop/Documents/Library/Containers/外接卷等），每个未授权
 ///   类别触发一次系统权限弹窗；macOS Java 安装位置高度标准化，已由
-///   MACOS_PATHS + `/usr/libexec/java_home -V` 覆盖，全盘扫描收益≈0；
+///   `qomicex-platform` 的 Java 候选（高优先级目录 + `/usr/libexec/java_home -V`）覆盖，全盘扫描收益≈0；
 /// - 其余平台：空。
 fn get_valid_drives(include_network_drives: bool) -> Vec<String> {
     let mut drives = get_windows_drives(include_network_drives);
