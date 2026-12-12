@@ -305,7 +305,8 @@ mod tests {
     use serde_json::json;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("qml-jarmod-{tag}-{}", uuid::Uuid::new_v4()));
+        let d = crate::util::platform::get_temp_dir()
+            .join(format!("qml-jarmod-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

@@ -384,53 +384,12 @@ impl FtbSource for FtbBase {
     }
 }
 
-/// 数据目录解析（源：`GetDataDir` 静态方法）。
-///
-/// 优先级：`QOMICEX_HOME` 环境变量（非空）→ 默认目录（本地应用数据目录 + `qomicex-launcher`）
-/// → `.qomicex-bootstrap` 文件内容（trim 后非空则使用）；均不满足时用默认目录。
+/// 数据目录：由 `qomicex-platform` 统一提供（QOMICEX_HOME / 平台数据目录 /
+/// `.qomicex-bootstrap` 重定向）。
 fn get_data_dir() -> String {
-    if let Ok(env) = std::env::var("QOMICEX_HOME") {
-        if !env.is_empty() {
-            return env;
-        }
-    }
-
-    let default_dir = local_app_data_dir().join("qomicex-launcher");
-    let bootstrap_file = default_dir.join(".qomicex-bootstrap");
-    if let Ok(content) = std::fs::read_to_string(&bootstrap_file) {
-        let custom = content.trim();
-        if !custom.is_empty() {
-            return custom.to_string();
-        }
-    }
-    default_dir.to_string_lossy().into_owned()
-}
-
-/// 本地应用数据目录（源：`Environment.GetFolderPath(SpecialFolder.LocalApplicationData)`）。
-///
-/// Windows：`%LOCALAPPDATA%`；其他平台：`$XDG_DATA_HOME` 或 `$HOME/.local/share`；
-/// 均不可用时回退当前目录。
-/// ⚠️ UNMAPPED：macOS 应为 `~/Library/Application Support`，此处按 XDG 处理；
-/// Android 无上述环境变量时回退当前目录，与 .NET 语义不完全一致。
-fn local_app_data_dir() -> std::path::PathBuf {
-    #[cfg(windows)]
-    if let Ok(dir) = std::env::var("LOCALAPPDATA") {
-        if !dir.is_empty() {
-            return std::path::PathBuf::from(dir);
-        }
-    }
-
-    if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
-        if !dir.is_empty() {
-            return std::path::PathBuf::from(dir);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return std::path::PathBuf::from(home).join(".local/share");
-        }
-    }
-    std::path::PathBuf::from(".")
+    qomicex_platform::Platform::current()
+        .map(|platform| platform.paths.data_dir().to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// 当前 Unix 时间戳（秒）（源：`DateTimeOffset.UtcNow.ToUnixTimeSeconds()`）。

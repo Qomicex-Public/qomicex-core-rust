@@ -29,7 +29,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -700,44 +700,12 @@ fn log_launch_error(err: &Error) {
     );
 }
 
-/// 数据目录（源 private static GetDataDir）：QOMICEX_HOME 环境变量（非空优先）→
-/// LocalApplicationData/qomicex-launcher；若存在 `.qomicex-bootstrap` 文件，读其内容
-/// （trim 后非空）作为自定义目录。
+/// 数据目录：由 `qomicex-platform` 统一提供（QOMICEX_HOME / 平台数据目录 /
+/// `.qomicex-bootstrap` 重定向）。
 fn get_data_dir() -> String {
-    if let Ok(env) = std::env::var("QOMICEX_HOME") {
-        if !env.is_empty() {
-            return env;
-        }
-    }
-    let default_dir = default_local_app_data().join("qomicex-launcher");
-    let bootstrap_file = default_dir.join(".qomicex-bootstrap");
-    if let Ok(content) = fs::read_to_string(&bootstrap_file) {
-        let custom_dir = content.trim();
-        if !custom_dir.is_empty() {
-            return custom_dir.to_string();
-        }
-    }
-    default_dir.to_string_lossy().into_owned()
-}
-
-/// LocalApplicationData（源 Environment.SpecialFolder.LocalApplicationData）：
-/// Windows %LOCALAPPDATA%；macOS ~/Library/Application Support；
-/// Linux $XDG_DATA_HOME 或 ~/.local/share；解析失败回退当前目录。
-fn default_local_app_data() -> PathBuf {
-    if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Library/Application Support"))
-            .unwrap_or_else(|| PathBuf::from("."))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
+    qomicex_platform::Platform::current()
+        .map(|platform| platform.paths.data_dir().to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Unix 秒 → UTC 时间串（近似源 `DateTime.UtcNow.ToString("O")`；⚠️ 无 chrono 依赖

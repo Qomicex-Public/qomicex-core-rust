@@ -918,6 +918,7 @@ dependencies = [
  "indexmap",
  "jni",
  "md-5",
+ "qomicex-platform",
  "regex",
  "reqwest",
  "serde",
@@ -932,6 +933,16 @@ dependencies = [
  "uuid",
  "winreg",
  "zip",
+]
+
+[[package]]
+name = "qomicex-platform"
+version = "0.1.0"
+source = "git+https://github.com/Qomicex-Public/Qomicex.Platform?rev=c4cdbc081c30615a6d852c4259a6b059536e63ed#c4cdbc081c30615a6d852c4259a6b059536e63ed"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
 ]
 
 [[package]]
