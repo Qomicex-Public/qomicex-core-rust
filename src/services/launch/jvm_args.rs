@@ -53,6 +53,7 @@ pub(crate) struct SplitParams {
 }
 
 /// 将拆分结果拼回完整 argv（与迁移前的 `select_params` 逐字一致）。
+#[cfg(test)]
 fn combine_split(split: SplitParams) -> Vec<String> {
     let mut params = split.jvm_args;
     if !split.classpath.is_empty() {
@@ -64,6 +65,7 @@ fn combine_split(split: SplitParams) -> Vec<String> {
     params
 }
 
+#[cfg(test)]
 fn join_classpath(classpath: &[PathBuf]) -> String {
     let separator = get_separator();
     classpath
@@ -154,8 +156,8 @@ impl LaunchExecutor {
     ///
     /// 返回 argv 数组而非整串：元素里带空格的参数（如 `-Dfoo=a b`）必须原样传递，
     /// 任何后续 `join` + 重新切词都会把它拆坏。
-    /// 对照用完整参数（测试校验拆分不改变顺序）；生产路径使用 `select_params_split`。
-    #[allow(dead_code)]
+    /// 对照用完整参数（仅测试校验拆分不改变顺序）；生产路径使用 `select_params_split`。
+    #[cfg(test)]
     pub(crate) fn select_params(&self, options: &LaunchOptions) -> Result<Vec<String>, Error> {
         Ok(combine_split(self.select_params_split(options)?))
     }
