@@ -1269,7 +1269,7 @@ impl InstallerProvider for InstallerProviderService {
     ) -> Result<Vec<ModLoaderResult>, Error> {
         const CACHE_EXPIRY_HOURS: u64 = 24;
         // 与 Forge 一致的文件缓存路径
-        let cache_dir = std::env::temp_dir().join("NeoForgeVersionCache");
+        let cache_dir = crate::util::platform::get_temp_dir().join("NeoForgeVersionCache");
         let cache_file = cache_dir.join(format!("{}.json", game_version.replace('-', "_")));
 
         // 缓存命中（未过期、非强制刷新）→ 直接返回

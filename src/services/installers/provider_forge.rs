@@ -865,7 +865,7 @@ pub(crate) fn get_promotions_cache_file_path(minecraft_version: &str) -> String 
 
 /// `%TEMP%/ForgeVersionCache`（三种 Forge 版本信息缓存的公共目录）。
 fn forge_cache_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("ForgeVersionCache")
+    crate::util::platform::get_temp_dir().join("ForgeVersionCache")
 }
 
 /// Cleanroom GitHub Releases 请求与解析（源 `GetCleanroomVersions` 的 try 块）。

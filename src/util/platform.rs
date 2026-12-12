@@ -98,21 +98,19 @@ pub fn get_arch() -> &'static str {
 
 // ── PathHelper（Minecraft 路径约定）──────────────────
 
-/// 获取 Minecraft 根目录（对应 PathHelper.GetMinecraftPath）：应用数据目录 + ".minecraft"
-/// C# 取 Environment.SpecialFolder.ApplicationData：
-///   Windows → %APPDATA%，macOS → ~/Library/Application Support，Linux → $XDG_CONFIG_HOME 或 ~/.config
-/// 基础目录无法解析时返回 None（C# 对应返回空字符串）
+/// 获取 Minecraft 根目录：由 `qomicex-platform` 提供（Windows APPDATA、
+/// macOS Application Support、Linux XDG/HOME）；Android 返回 `None`。
 pub fn get_minecraft_path() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-    }?;
-    Some(base.join(".minecraft"))
+    qomicex_platform::Platform::current()
+        .ok()
+        .and_then(|platform| platform.paths.default_game_dir())
+}
+
+/// 临时目录：由 `qomicex-platform` 提供；未初始化时回退系统临时目录。
+pub fn get_temp_dir() -> PathBuf {
+    qomicex_platform::Platform::current()
+        .map(|platform| platform.paths.temp_dir())
+        .unwrap_or_else(|_| std::env::temp_dir())
 }
 
 /// 获取版本目录（对应 PathHelper.GetVersionPath）：gameRoot/versions/versionId

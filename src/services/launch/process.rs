@@ -29,13 +29,11 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use futures::future::OptionFuture;
-use tokio::io::AsyncBufReadExt;
 use tokio::sync::broadcast;
 
 use crate::api::version::VersionLocator as _;
@@ -79,6 +77,91 @@ fn game_log_tx() -> broadcast::Sender<GameLogLine> {
 /// 订阅所有游戏进程的实时输出（每实例归属由订阅方按 `GameLogLine::pid` 关联）。
 pub fn subscribe_game_log() -> broadcast::Receiver<GameLogLine> {
     game_log_tx().subscribe()
+}
+
+/// JVM 日志可能早于 handle 返回；先缓冲，拿到 pid 后按原顺序补发。
+#[derive(Default)]
+struct LogGate {
+    pid: std::sync::atomic::AtomicI32,
+    pending: std::sync::Mutex<Vec<qomicex_platform::LogLine>>,
+}
+
+impl LogGate {
+    fn push(&self, line: qomicex_platform::LogLine) {
+        let pid = self.pid.load(std::sync::atomic::Ordering::SeqCst);
+        if pid == 0 {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.push(line);
+            }
+            return;
+        }
+        send_game_log(pid, line);
+    }
+
+    fn set_pid(&self, pid: i32) {
+        self.pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+        let pending = self
+            .pending
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        for line in pending {
+            send_game_log(pid, line);
+        }
+    }
+}
+
+fn send_game_log(pid: i32, line: qomicex_platform::LogLine) {
+    let is_stdout = matches!(line.stream, qomicex_platform::LogStream::Stdout);
+    if is_stdout {
+        println!("[OUT] {}", line.text);
+    } else {
+        eprintln!("[ERR] {}", line.text);
+    }
+    let _ = game_log_tx().send(GameLogLine {
+        pid,
+        is_stdout,
+        text: line.text,
+    });
+}
+
+type GameHandle = std::sync::Arc<dyn qomicex_platform::JvmHandle>;
+
+static GAME_HANDLES: OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<i32, std::sync::Weak<dyn qomicex_platform::JvmHandle>>,
+    >,
+> = OnceLock::new();
+
+fn game_handles() -> &'static std::sync::Mutex<
+    std::collections::HashMap<i32, std::sync::Weak<dyn qomicex_platform::JvmHandle>>,
+> {
+    GAME_HANDLES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn register_game_handle(pid: i32, handle: &GameHandle) {
+    if let Ok(mut handles) = game_handles().lock() {
+        handles.insert(pid, std::sync::Arc::downgrade(handle));
+    }
+}
+
+fn unregister_game_handle(pid: i32) {
+    if let Ok(mut handles) = game_handles().lock() {
+        handles.remove(&pid);
+    }
+}
+
+/// 先走平台句柄（Android 只能协作停止）；不在表里时回退桌面进程树结束。
+fn stop_game_process(pid: i32) -> bool {
+    let handle = game_handles()
+        .lock()
+        .ok()
+        .and_then(|handles| handles.get(&pid).and_then(std::sync::Weak::upgrade));
+    if let Some(handle) = handle {
+        handle.request_stop();
+        return true;
+    }
+    kill_tree(pid)
 }
 
 /// 游戏进程退出事件（供启动器后端崩溃检测：按 `pid` 关联实例，`code` 判定崩溃）。
@@ -155,14 +238,16 @@ impl crate::api::launch::LaunchExecutor for LaunchExecutor {
     /// （`ps -eo pid=,ppid=` 解析，从叶子到根 `kill -9`）→ 最后杀主进程。
     /// 进程树 kill 用子进程递归实现（Android toybox 的 ps 支持 -eo 输出格式）。
     async fn kill(&self, process_id: i32) -> Result<bool, Error> {
-        // 子进程命令是阻塞调用，移出 async worker，避免拖慢同线程的其他任务
-        Ok(tokio::task::spawn_blocking(move || kill_tree(process_id))
-            .await
-            .unwrap_or(false))
+        // 子进程命令 / JVM 停止都是阻塞调用，移出 async worker。
+        Ok(
+            tokio::task::spawn_blocking(move || stop_game_process(process_id))
+                .await
+                .unwrap_or(false),
+        )
     }
 
     fn kill_blocking(&self, process_id: i32) -> bool {
-        kill_tree(process_id)
+        stop_game_process(process_id)
     }
 }
 
@@ -276,7 +361,7 @@ impl LaunchExecutor {
         if let Some(cb) = options.on_stage.as_ref() {
             cb("params");
         }
-        let params = self.select_params(options)?;
+        let split = self.select_params_split(options)?;
 
         // 源：FileName = NormalizeArg(launchOptions.JavaOptions?.JavaPath ?? "java")
         let java_path = options
@@ -285,9 +370,8 @@ impl LaunchExecutor {
             .map(|j| j.java_path.as_str())
             .unwrap_or("java");
         let file_name = crate::services::launch::jvm_args::normalize_arg(java_path);
-        // ⚠️ 偏差：normalize_arg 对含空格路径加外层引号；直接传给 Command::new 时，
-        // Windows CreateProcess 会将带引号的 exe 路径解析失败（os error 123，
-        // ERROR_INVALID_NAME），Unix execvp 亦不去引号 → 统一在此去引号（见日志 p34）
+        // ⚠️ 偏差：normalize_arg 对含空格路径加外层引号；平台层直接用该路径启动，
+        // 带引号的 exe 路径会被 CreateProcess/execvp 拒绝 → 统一在此去引号（见日志 p34）
         let file_name = file_name.trim_matches('"').to_string();
 
         // 源：WorkingDirectory = VersionIsolation ? gameDir/versions/version : gameDir
@@ -298,56 +382,67 @@ impl LaunchExecutor {
         };
 
         // 源：Console.Error.WriteLine($"> {NormalizeArg(...)} {paramsStr}")
-        eprintln!("> {} {}", file_name, params.join(" "));
+        let mut display_params = split.jvm_args.clone();
+        display_params.push(split.main_class.clone());
+        display_params.extend(split.game_args.clone());
+        eprintln!("> {} {}", file_name, display_params.join(" "));
 
-        // 源：ProcessStartInfo{ UseShellExecute=false, RedirectStandardOutput=true,
-        //      RedirectStandardError=true, CreateNoWindow=true } + process.Start()
-        // 参数已是 argv：直接传数组，不能再 join 后切分（含空格的单个参数会被拆开）。
-        let mut cmd = tokio::process::Command::new(&file_name);
-        cmd.args(&params)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .current_dir(&working_dir);
-        // 源 CreateNoWindow=true：Windows 下不创建控制台窗口（CREATE_NO_WINDOW）
-        // tokio::process::Command::creation_flags 为固有方法，无需导入 trait
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| Error::Params {
-            message: format!("启动失败,{e}"),
-            source: Some(Box::new(e)),
+        let platform = qomicex_platform::Platform::current().map_err(|error| Error::Params {
+            message: format!("平台未初始化: {error}"),
+            source: None,
         })?;
+        if !platform.jvm.supported() {
+            return Err(Error::Params {
+                message: "当前平台不支持 JVM 启动".to_string(),
+                source: None,
+            });
+        }
 
-        // 源：LaunchResult.ProcessId = process.Id
-        let process_id = child.id().map(|id| id as i32).unwrap_or(0);
+        let plan = qomicex_platform::JvmLaunchPlan {
+            java_home: Self::java_home_from_executable(&file_name),
+            target: qomicex_platform::LaunchTarget::MainClass {
+                main_class: split.main_class,
+                classpath: split.classpath,
+                program_args: split.game_args,
+            },
+            jvm_args: split.jvm_args,
+            env: Vec::new(),
+            cwd: Some(working_dir),
+            renderer_library: None,
+        };
 
-        // 输出管道处理（源：BeginOutputReadLine / BeginErrorReadLine 的读线程 + Exited 事件）：
-        // 后台任务并行逐行读取 stdout/stderr（必须读管道，否则子进程输出缓冲满会阻塞），
-        // 读完后等待进程退出并打印退出码。launch 立即返回，与源行为一致（源返回时进程刚启动）。
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        tokio::spawn(async move {
-            let out_fut =
-                OptionFuture::from(stdout_pipe.map(|p| forward_pipe(p, true, process_id)));
-            let err_fut =
-                OptionFuture::from(stderr_pipe.map(|p| forward_pipe(p, false, process_id)));
-            let _ = futures::future::join(out_fut, err_fut).await;
-            // 源：process.Exited → result.OnExit?.Invoke(process.ExitCode)（写 stderr）+ Dispose。
-            // 退出码同时广播到退出总线，供启动器后端做崩溃检测/诊断收集。
-            let mut child = child;
-            match child.wait().await {
-                Ok(status) => {
-                    let code = status.code().unwrap_or(-1);
-                    eprintln!("进程退出，代码: {}", code);
+        // JVM 日志可能早于 handle 返回；先缓冲，拿到 pid 后按原顺序补发。
+        let gate = std::sync::Arc::new(LogGate::default());
+        let sink_gate = gate.clone();
+        let log_sink = std::sync::Arc::new(move |line: qomicex_platform::LogLine| {
+            sink_gate.push(line);
+        });
+        let handle = platform
+            .jvm
+            .launch(plan, log_sink)
+            .map_err(|error| Error::Params {
+                message: format!("启动失败,{error}"),
+                source: None,
+            })?;
+        let process_id = handle.pid().map(|pid| pid as i32).unwrap_or(0);
+        let handle: std::sync::Arc<dyn qomicex_platform::JvmHandle> = std::sync::Arc::from(handle);
+        gate.set_pid(process_id);
+        register_game_handle(process_id, &handle);
+
+        // 源：process.Exited → 写退出码并广播退出事件；launch 仍立即返回。
+        let wait_handle = handle;
+        tokio::task::spawn_blocking(move || {
+            match wait_handle.wait() {
+                Ok(exit) => {
+                    eprintln!("进程退出，代码: {}", exit.code);
                     let _ = game_exit_tx().send(GameExitEvent {
                         pid: process_id,
-                        code,
+                        code: exit.code,
                     });
                 }
-                Err(e) => eprintln!("等待进程退出失败: {e}"),
+                Err(error) => eprintln!("等待进程退出失败: {error}"),
             }
+            unregister_game_handle(process_id);
         });
 
         Ok(LaunchResult {
@@ -355,6 +450,20 @@ impl LaunchExecutor {
             process_id,
             message: Some(format!("进程已启动: {process_id}")),
         })
+    }
+
+    /// 从 `java` 可执行文件路径反推 `java_home`（`.../bin/java` 的上两级）。
+    fn java_home_from_executable(java_path: &str) -> std::path::PathBuf {
+        let path = Path::new(java_path);
+        let is_java = path
+            .file_name()
+            .map(|name| name == "java" || name == "java.exe")
+            .unwrap_or(false);
+        let bin_dir = path.parent().filter(|_| is_java);
+        match bin_dir.and_then(Path::parent) {
+            Some(home) => home.to_path_buf(),
+            None => std::path::PathBuf::new(),
+        }
     }
 
     /// 有效游戏目录（源 LaunchAsync 开头对 `_gameDir` 的覆盖规则：
@@ -635,49 +744,6 @@ impl LaunchExecutor {
 
 // ── 源 private static / 辅助函数 ────────────────────────
 
-/// 逐行读取子进程管道并转发到控制台 + 全局实时日志总线
-/// （源 BeginOutputReadLine / BeginErrorReadLine 的
-/// 行读取线程语义；空行丢弃，对应源 `if (!string.IsNullOrEmpty(e.Data))`；
-/// 输出流向：源 OnOutput → Console.WriteLine("[OUT] ...")，OnError → Console.Error.WriteLine）。
-///
-/// 除控制台外，每行还广播到 [`subscribe_game_log`] 返回的全局总线，供启动器后端
-/// 按 PID 归属到实例后实时推送日志（本库自身不保留任何状态）。
-async fn forward_pipe<R>(mut pipe: R, is_stdout: bool, pid: i32)
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut reader = tokio::io::BufReader::new(&mut pipe);
-    let mut buf: Vec<u8> = Vec::new();
-    let tx = game_log_tx();
-    loop {
-        buf.clear();
-        // 按字节读行（read_until），不要求合法 UTF-8：游戏输出里的 mod 文件名等
-        // 常为系统代码页编码（如 GBK），严格 UTF-8 的 read_line 遇非法字节会返回
-        // InvalidData，读取线程随即 break → 此后所有输出丢失（日志窗口中途冻结，
-        // 游戏本体仍正常运行）。lossy 解码把非法字节替换为 U+FFFD，读取永不中断。
-        match reader.read_until(b'\n', &mut buf).await {
-            // 0 = EOF；读错误同样结束（源读线程异常不向外传播）
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&buf);
-                let trimmed = text.trim_end_matches(['\r', '\n']);
-                if !trimmed.is_empty() {
-                    if is_stdout {
-                        println!("[OUT] {trimmed}");
-                    } else {
-                        eprintln!("[ERR] {trimmed}");
-                    }
-                    let _ = tx.send(GameLogLine {
-                        pid,
-                        is_stdout,
-                        text: trimmed.to_string(),
-                    });
-                }
-            }
-        }
-    }
-}
-
 /// 源 catch 块：写入 `logs/launch-errors.log`（尽力而为，失败静默）。
 /// 记录格式 `[{UTC:O}] [LaunchExecutor] {ex}\n\n`；时间戳为秒级 UTC（近似，见 unix_to_utc_string）。
 fn log_launch_error(err: &Error) {
@@ -700,44 +766,12 @@ fn log_launch_error(err: &Error) {
     );
 }
 
-/// 数据目录（源 private static GetDataDir）：QOMICEX_HOME 环境变量（非空优先）→
-/// LocalApplicationData/qomicex-launcher；若存在 `.qomicex-bootstrap` 文件，读其内容
-/// （trim 后非空）作为自定义目录。
+/// 数据目录：由 `qomicex-platform` 统一提供（QOMICEX_HOME / 平台数据目录 /
+/// `.qomicex-bootstrap` 重定向）。
 fn get_data_dir() -> String {
-    if let Ok(env) = std::env::var("QOMICEX_HOME") {
-        if !env.is_empty() {
-            return env;
-        }
-    }
-    let default_dir = default_local_app_data().join("qomicex-launcher");
-    let bootstrap_file = default_dir.join(".qomicex-bootstrap");
-    if let Ok(content) = fs::read_to_string(&bootstrap_file) {
-        let custom_dir = content.trim();
-        if !custom_dir.is_empty() {
-            return custom_dir.to_string();
-        }
-    }
-    default_dir.to_string_lossy().into_owned()
-}
-
-/// LocalApplicationData（源 Environment.SpecialFolder.LocalApplicationData）：
-/// Windows %LOCALAPPDATA%；macOS ~/Library/Application Support；
-/// Linux $XDG_DATA_HOME 或 ~/.local/share；解析失败回退当前目录。
-fn default_local_app_data() -> PathBuf {
-    if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Library/Application Support"))
-            .unwrap_or_else(|| PathBuf::from("."))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
+    qomicex_platform::Platform::current()
+        .map(|platform| platform.paths.data_dir().to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Unix 秒 → UTC 时间串（近似源 `DateTime.UtcNow.ToString("O")`；⚠️ 无 chrono 依赖
@@ -812,48 +846,6 @@ mod tests {
         assert!(s.contains('.'));
     }
 
-    /// 回归：游戏输出含非 UTF-8 字节（如 GBK 编码的 mod 文件名）时，
-    /// forward_pipe 必须继续读取后续行，不得中途停止。
-    /// 修复前用 read_line（严格 UTF-8）：第 3 行非法字节 → InvalidData → break，
-    /// 第 4/5 行永远收不到；修复后 read_until + lossy 解码，全部 5 行到达。
-    #[tokio::test]
-    async fn forward_pipe_survives_invalid_utf8() {
-        let mut rx = subscribe_game_log();
-        let pid = 987_654;
-
-        let mut data: Vec<u8> = Vec::new();
-        data.extend_from_slice(b"line1 ok\n");
-        data.extend_from_slice(b"line2 ok\n");
-        // GBK 字节（非 UTF-8）：模拟 [JEI<中文>] 文件名
-        data.extend_from_slice(b"[JEI]\xCE\xD2\xB5\xC4\xCA\xC0\xBD\xE7.jar\n");
-        data.extend_from_slice(b"line4 after-bad\n");
-        data.extend_from_slice(b"line5 after-bad\n");
-
-        forward_pipe(std::io::Cursor::new(data), true, pid).await;
-
-        let mut got: Vec<String> = Vec::new();
-        while let Ok(line) = rx.try_recv() {
-            if line.pid == pid {
-                got.push(line.text);
-            }
-        }
-        assert_eq!(got.len(), 5, "非 UTF-8 行后仍应读到全部 5 行: {got:?}");
-        assert_eq!(got[0], "line1 ok");
-        assert_eq!(got[3], "line4 after-bad", "坏字节行之后的行必须到达");
-        assert_eq!(got[4], "line5 after-bad");
-        // 非法字节以 U+FFFD 替换，行其余内容保留
-        assert!(
-            got[2].contains("JEI"),
-            "坏字节行的可解码部分应保留: {:?}",
-            got[2]
-        );
-        assert!(
-            got[2].contains('\u{FFFD}'),
-            "非法字节应替换为 U+FFFD: {:?}",
-            got[2]
-        );
-    }
-
     /// 退出事件总线连通性：订阅后发送，接收方应按序收到事件
     /// （真实进程退出 → launch_inner 后台任务发布的链路由启动器集成场景覆盖）。
     #[tokio::test]
@@ -877,6 +869,47 @@ mod tests {
         use crate::api::launch::LaunchExecutor as _;
         let executor = LaunchExecutor::new("Qomicex".to_string(), String::new());
         assert!(!executor.kill_blocking(i32::MAX));
+    }
+
+    #[test]
+    fn java_home_is_derived_from_bin_java() {
+        #[cfg(windows)]
+        {
+            let home = LaunchExecutor::java_home_from_executable(r"C:\Tools\jdk-21\bin\java.exe");
+            assert_eq!(home, std::path::PathBuf::from(r"C:\Tools\jdk-21"));
+        }
+        #[cfg(unix)]
+        {
+            let home = LaunchExecutor::java_home_from_executable("/usr/lib/jvm/java-21/bin/java");
+            assert_eq!(home, std::path::PathBuf::from("/usr/lib/jvm/java-21"));
+        }
+        assert!(
+            LaunchExecutor::java_home_from_executable("java")
+                .as_os_str()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn log_gate_flushes_early_lines_after_pid() {
+        let mut rx = subscribe_game_log();
+        let gate = LogGate::default();
+        gate.push(qomicex_platform::LogLine {
+            stream: qomicex_platform::LogStream::Stdout,
+            text: "early".to_string(),
+        });
+        gate.set_pid(987_653);
+
+        let mut flushed = None;
+        while let Ok(line) = rx.try_recv() {
+            if line.pid == 987_653 {
+                flushed = Some(line);
+                break;
+            }
+        }
+        let line = flushed.expect("early log flushed after pid");
+        assert_eq!(line.text, "early");
+        assert!(line.is_stdout);
     }
 
     /// 额外库参与 natives 解压：只取 natives 角色（同名覆盖），普通库不进 natives 列表；
