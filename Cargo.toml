@@ -11,7 +11,7 @@ repository = "https://github.com/Qomicex-Public/qomicex-core-rust"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
-qomicex-platform = { git = "https://github.com/Qomicex-Public/Qomicex.Platform", rev = "f35ec70f982a6e9ceb24be671695165141b9362b" }
+qomicex-platform = { git = "https://github.com/Qomicex-Public/Qomicex.Platform", rev = "324c66e5d97b10ddb4a5fec604ca658b75f91de3" }
 # 桌面 release 不导出 JNI（lib.rs 按 cfg 门控 jni 模块）；保留为普通依赖是因为
 # 桌面 `cargo test` 以 test cfg 编译 jni 模块做类型检查。
 # TODO(#475): Phase 4 再评估改为 target 专属依赖。
