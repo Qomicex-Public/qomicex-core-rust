@@ -686,7 +686,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -1197,7 +1197,7 @@ dependencies = [
 [[package]]
 name = "qomicex-platform"
 version = "0.1.0"
-source = "git+https://github.com/Qomicex-Public/Qomicex.Platform?rev=324c66e5d97b10ddb4a5fec604ca658b75f91de3#324c66e5d97b10ddb4a5fec604ca658b75f91de3"
+source = "git+https://github.com/Qomicex-Public/Qomicex.Platform?rev=6c60ca35173ed88b666ad50c30882ed814ea8c4b#6c60ca35173ed88b666ad50c30882ed814ea8c4b"
 dependencies = [
  "jni",
  "libc",
@@ -1224,7 +1224,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.19",
  "tokio",
  "tracing",
@@ -1262,7 +1262,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -1485,7 +1485,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1754,7 +1754,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

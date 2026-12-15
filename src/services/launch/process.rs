@@ -82,24 +82,26 @@ pub fn subscribe_game_log() -> broadcast::Receiver<GameLogLine> {
 /// JVM 日志可能早于 handle 返回；先缓冲，拿到 pid 后按原顺序补发。
 #[derive(Default)]
 struct LogGate {
+    ready: std::sync::atomic::AtomicBool,
     pid: std::sync::atomic::AtomicI32,
     pending: std::sync::Mutex<Vec<qomicex_platform::LogLine>>,
 }
 
 impl LogGate {
     fn push(&self, line: qomicex_platform::LogLine) {
-        let pid = self.pid.load(std::sync::atomic::Ordering::SeqCst);
-        if pid == 0 {
+        if !self.ready.load(std::sync::atomic::Ordering::SeqCst) {
             if let Ok(mut pending) = self.pending.lock() {
                 pending.push(line);
             }
             return;
         }
+        let pid = self.pid.load(std::sync::atomic::Ordering::SeqCst);
         send_game_log(pid, line);
     }
 
     fn set_pid(&self, pid: i32) {
         self.pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+        self.ready.store(true, std::sync::atomic::Ordering::SeqCst);
         let pending = self
             .pending
             .lock()
@@ -924,6 +926,28 @@ mod tests {
         let line = flushed.expect("early log flushed after pid");
         assert_eq!(line.text, "early");
         assert!(line.is_stdout);
+    }
+
+    #[test]
+    fn log_gate_emits_lines_when_pid_is_zero() {
+        let mut rx = subscribe_game_log();
+        let gate = LogGate::default();
+        gate.set_pid(0);
+        gate.push(qomicex_platform::LogLine {
+            stream: qomicex_platform::LogStream::Stderr,
+            text: "zero-pid-after-ready".to_string(),
+        });
+
+        let mut found = None;
+        while let Ok(line) = rx.try_recv() {
+            if line.text == "zero-pid-after-ready" {
+                found = Some(line);
+                break;
+            }
+        }
+        let line = found.expect("line after ready is emitted even with pid 0");
+        assert_eq!(line.pid, 0);
+        assert!(!line.is_stdout);
     }
 
     /// 额外库参与 natives 解压：只取 natives 角色（同名覆盖），普通库不进 natives 列表；
