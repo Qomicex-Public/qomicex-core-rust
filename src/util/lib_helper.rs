@@ -162,17 +162,49 @@ pub fn merge_libraries(lib_list: &mut Vec<Library>, extra: &[Library]) {
     }
 }
 
+enum RemoveRule {
+    Coord { exact: String, prefix: String },
+    Glob(Regex),
+}
+
+impl RemoveRule {
+    fn from_coord(coord: &str) -> Self {
+        if coord.contains('*') {
+            let pattern = coord
+                .split('*')
+                .map(regex::escape)
+                .collect::<Vec<_>>()
+                .join(".*");
+            // 转义后的字面量与 .* 拼接必然可编译。
+            Self::Glob(Regex::new(&format!("^{pattern}$")).expect("escaped glob must be valid"))
+        } else {
+            Self::Coord {
+                exact: coord.to_string(),
+                prefix: format!("{coord}:"),
+            }
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Coord { exact, prefix } => name == exact || name.starts_with(prefix),
+            Self::Glob(pattern) => pattern.is_match(name),
+        }
+    }
+}
+
 /// 移除启动器指定要排除的库（非源函数，`LaunchOptions.remove_libraries`）。
-/// 坐标按 `group:artifact` 匹配：精确名或该坐标下的任意版本 / classifier 都移除。
+/// 不含 `*` 时按坐标精确匹配或 `coord:` 前缀匹配（任意版本 / classifier）；
+/// 含 `*` 时按完整 `lib.name` 做 glob，`*` 匹配任意字符（含空串与冒号），大小写敏感。
 pub fn remove_libraries(lib_list: &mut Vec<Library>, remove: &[String]) {
     if remove.is_empty() {
         return;
     }
-    lib_list.retain(|lib| {
-        !remove
-            .iter()
-            .any(|coord| lib.name == *coord || lib.name.starts_with(&format!("{coord}:")))
-    });
+    let rules: Vec<RemoveRule> = remove
+        .iter()
+        .map(|coord| RemoveRule::from_coord(coord))
+        .collect();
+    lib_list.retain(|lib| !rules.iter().any(|rule| rule.matches(&lib.name)));
 }
 
 /// 移除 -all 聚合库与其独立拆分库之间的版本冲突（对应 LibHelper.RemoveConflictingLibraries）
@@ -455,5 +487,102 @@ fn string_compare_ordinal(left: &str, right: &str) -> i32 {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lib(name: &str) -> Library {
+        Library {
+            name: name.to_string(),
+            downloads: None,
+            rules: None,
+            natives: None,
+            extract: None,
+        }
+    }
+
+    fn remaining_names(libs: &[Library]) -> Vec<&str> {
+        libs.iter().map(|lib| lib.name.as_str()).collect()
+    }
+
+    #[test]
+    fn remove_libraries_wildcard_drops_whole_group_only() {
+        let mut libs = vec![
+            lib("org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209"),
+            lib("org.lwjgl.lwjgl:lwjgl_util:2.9.2-nightly-20140822"),
+            lib("org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly-20150209:natives-linux"),
+            lib("org.lwjgl:lwjgl:3.3.3"),
+            lib("org.lwjgl:lwjgl-glfw:3.3.3"),
+            lib("org.lwjgl:lwjgl:3.3.3:natives-freebsd-x64"),
+            lib("com.other:art:1"),
+        ];
+        remove_libraries(&mut libs, &["org.lwjgl.lwjgl:*".to_string()]);
+        assert_eq!(
+            remaining_names(&libs),
+            vec![
+                "org.lwjgl:lwjgl:3.3.3",
+                "org.lwjgl:lwjgl-glfw:3.3.3",
+                "org.lwjgl:lwjgl:3.3.3:natives-freebsd-x64",
+                "com.other:art:1",
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_libraries_wildcard_matches_versions_and_classifiers() {
+        let mut libs = vec![
+            lib("org.lwjgl:lwjgl:3.3.1"),
+            lib("org.lwjgl:lwjgl-glfw:3.3.1"),
+            lib("org.lwjgl:lwjgl:3.3.1:natives-linux"),
+            lib("org.lwjgl:lwjgl:3.3.3"),
+        ];
+        remove_libraries(&mut libs, &["org.lwjgl:*:3.3.1".to_string()]);
+        assert_eq!(
+            remaining_names(&libs),
+            vec![
+                "org.lwjgl:lwjgl:3.3.1:natives-linux",
+                "org.lwjgl:lwjgl:3.3.3",
+            ]
+        );
+        remove_libraries(&mut libs, &["org.lwjgl:*:3.3.1*".to_string()]);
+        assert_eq!(remaining_names(&libs), vec!["org.lwjgl:lwjgl:3.3.3"]);
+    }
+
+    #[test]
+    fn remove_libraries_wildcard_escapes_regex_metacharacters() {
+        let mut libs = vec![
+            lib("com.example:foo.bar:1"),
+            lib("comXexample:foo.bar:1"),
+            lib("com.example:fooXbar:1"),
+        ];
+        remove_libraries(&mut libs, &["com.example:foo.bar:*".to_string()]);
+        assert_eq!(
+            remaining_names(&libs),
+            vec!["comXexample:foo.bar:1", "com.example:fooXbar:1"]
+        );
+        remove_libraries(&mut libs, &["*".to_string()]);
+        assert!(libs.is_empty());
+    }
+
+    #[test]
+    fn remove_libraries_without_wildcard_keeps_exact_and_prefix_behavior() {
+        let mut libs = vec![
+            lib("org.lwjgl:lwjgl:3.3.3"),
+            lib("org.lwjgl:lwjgl:3.3.3:natives-linux"),
+            lib("org.lwjgl:lwjgl-glfw:3.3.3"),
+            lib("org.lwjgl:lwjgl-glfw:3.3.1"),
+            lib("com.other:art:1"),
+        ];
+        remove_libraries(
+            &mut libs,
+            &[
+                "org.lwjgl:lwjgl:3.3.3".to_string(),
+                "org.lwjgl:lwjgl-glfw".to_string(),
+            ],
+        );
+        assert_eq!(remaining_names(&libs), vec!["com.other:art:1"]);
     }
 }
