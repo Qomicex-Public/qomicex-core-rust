@@ -305,6 +305,13 @@ pub(crate) struct OverrideExtractor<'a> {
     overwritten: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
+fn override_options_lock(path: &std::path::Path) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
+    path.file_name()?
+        .to_str()?
+        .eq_ignore_ascii_case("options.txt")
+        .then(|| crate::services::options::options_txt::options_lock(path))
+}
+
 impl<'a> OverrideExtractor<'a> {
     /// 建解压上下文；目标盘剩余空间探测失败 → Err（宁可安装失败，也不在未知余量下写盘）。
     pub(crate) fn new(root: &'a std::path::Path) -> Result<Self, String> {
@@ -422,6 +429,10 @@ impl<'a> OverrideExtractor<'a> {
                 "条目实际解压 {written} 字节，超过声明 {declared} 字节"
             ));
         }
+        let lock = override_options_lock(&destination_path);
+        let _guard = lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
         // 记录目标是否本来存在：只有本次新建的才在回滚时删除
         let was_new = !destination_path.exists();
         // 覆盖既有文件前先备份其原内容：安装失败要能还原，而不只是「不删」
@@ -477,6 +488,10 @@ impl<'a> OverrideExtractor<'a> {
     /// 逆序删除：先文件后其父目录。
     pub(crate) fn rollback(&mut self) {
         for path in self.created.drain(..).rev() {
+            let lock = override_options_lock(&path);
+            let _guard = lock
+                .as_ref()
+                .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
             if path.is_dir() {
                 let _ = std::fs::remove_dir(&path);
             } else {
@@ -484,6 +499,10 @@ impl<'a> OverrideExtractor<'a> {
             }
         }
         for (original, backup) in self.overwritten.drain(..).rev() {
+            let lock = override_options_lock(&original);
+            let _guard = lock
+                .as_ref()
+                .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
             // 还原原内容；失败则至少把备份留在原地，不静默丢弃用户数据
             if std::fs::copy(&backup, &original).is_ok() {
                 let _ = std::fs::remove_file(&backup);
