@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use crate::api::options::OptionsProvider as OptionsProviderApi;
 use crate::error::Error;
@@ -238,8 +238,21 @@ impl OptionsProvider {
     ///   `resourcePacks:["a=b.zip"]`）；键取分隔符前、值取分隔符后，两侧 Trim；
     ///   无分隔符的行跳过；重复键原位替换、新键追加（源 `dict[key] = value`）。
     fn load_internal(&self) -> Result<Vec<(String, String)>, Error> {
-        let _guard = OPTIONS_IO.read().unwrap_or_else(|e| e.into_inner());
+        let lock = options_lock(&self.get_option_file_path());
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.load_unlocked()
+    }
+
+    fn update_options(&self, update: impl FnOnce(&mut Vec<(String, String)>)) -> Result<(), Error> {
+        let lock = options_lock(&self.get_option_file_path());
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut config = self.load_unlocked()?;
+        update(&mut config);
+        let option_file_path = self.get_option_file_path();
+        self.save_internal(&config).map_err(|e| Error::Params {
+            message: format!("写入 options.txt 失败（{option_file_path:?}）: {e}"),
+            source: None,
+        })
     }
 
     fn load_unlocked(&self) -> Result<Vec<(String, String)>, Error> {
@@ -292,8 +305,32 @@ impl OptionsProvider {
     }
 }
 
-// 不同实例可以共用同一份 options.txt，锁必须跨 Provider 覆盖整个读改写过程。
-static OPTIONS_IO: RwLock<()> = RwLock::new(());
+pub(crate) fn options_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    // 文件和版本目录都可能尚未创建。解析已存在的祖先，保持首次写入前后的键一致。
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let key = path
+        .ancestors()
+        .skip(1)
+        .find_map(|parent| {
+            let dir = parent.canonicalize().ok()?;
+            Some(
+                dir.join(path.strip_prefix(parent).ok()?)
+                    .with_file_name("options.txt"),
+            )
+        })
+        .unwrap_or(path);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// 字典语义 upsert（同 .NET `dict[key] = value`）：
 /// 已存在 key → 原位替换值（.NET Dictionary 保留插入位）；否则追加末尾
@@ -385,14 +422,7 @@ impl OptionsProviderApi for OptionsProvider {
             });
         }
 
-        let _guard = OPTIONS_IO.write().unwrap_or_else(|e| e.into_inner());
-        let mut config = self.load_unlocked()?;
-        upsert(&mut config, name.to_string(), value.to_string());
-        let option_file_path = self.get_option_file_path();
-        self.save_internal(&config).map_err(|e| Error::Params {
-            message: format!("写入 options.txt 失败（{option_file_path:?}）: {e}"),
-            source: None,
-        })
+        self.update_options(|config| upsert(config, name.to_string(), value.to_string()))
     }
 
     /// 设置选项值（源：SetOption(GameOption option) 重载，改名 set_option_from）
@@ -551,6 +581,30 @@ mod tests {
             game_version.to_string(),
             true,
         )
+    }
+
+    #[test]
+    fn update_excludes_only_the_same_file_after_loading() {
+        let root = temp_root("lock-scope");
+        let options = provider(&root, "shared", "1.20.1");
+        let path = options.get_option_file_path();
+        options
+            .update_options(|_| {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let same = options_lock(&path);
+                        assert!(matches!(
+                            same.try_lock(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ));
+                        let other = options_lock(&root.join("options.txt"));
+                        assert!(other.try_lock().is_ok());
+                    });
+                });
+            })
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
