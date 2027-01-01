@@ -42,6 +42,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use crate::api::options::OptionsProvider as OptionsProviderApi;
 use crate::error::Error;
@@ -237,6 +238,11 @@ impl OptionsProvider {
     ///   `resourcePacks:["a=b.zip"]`）；键取分隔符前、值取分隔符后，两侧 Trim；
     ///   无分隔符的行跳过；重复键原位替换、新键追加（源 `dict[key] = value`）。
     fn load_internal(&self) -> Result<Vec<(String, String)>, Error> {
+        let _guard = OPTIONS_IO.read().unwrap_or_else(|e| e.into_inner());
+        self.load_unlocked()
+    }
+
+    fn load_unlocked(&self) -> Result<Vec<(String, String)>, Error> {
         let mut dict: Vec<(String, String)> = Vec::new();
         let option_file_path = self.get_option_file_path();
         let content = match fs::read_to_string(&option_file_path) {
@@ -285,6 +291,9 @@ impl OptionsProvider {
         writer.flush()
     }
 }
+
+// 不同实例可以共用同一份 options.txt，锁必须跨 Provider 覆盖整个读改写过程。
+static OPTIONS_IO: RwLock<()> = RwLock::new(());
 
 /// 字典语义 upsert（同 .NET `dict[key] = value`）：
 /// 已存在 key → 原位替换值（.NET Dictionary 保留插入位）；否则追加末尾
@@ -376,7 +385,8 @@ impl OptionsProviderApi for OptionsProvider {
             });
         }
 
-        let mut config = self.load_internal()?;
+        let _guard = OPTIONS_IO.write().unwrap_or_else(|e| e.into_inner());
+        let mut config = self.load_unlocked()?;
         upsert(&mut config, name.to_string(), value.to_string());
         let option_file_path = self.get_option_file_path();
         self.save_internal(&config).map_err(|e| Error::Params {
@@ -541,6 +551,26 @@ mod tests {
             game_version.to_string(),
             true,
         )
+    }
+
+    #[test]
+    fn concurrent_providers_keep_both_updates() {
+        let root = temp_root("concurrent");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (key, value) in [("toggle", "on"), ("fov", "0.75")] {
+                let options = provider(&root, "shared", "1.20.1");
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    options.set_option(key, value).unwrap();
+                });
+            }
+        });
+        let written = fs::read_to_string(root.join("versions/shared/options.txt")).unwrap();
+        assert!(written.lines().any(|line| line == "toggle:on"));
+        assert!(written.lines().any(|line| line == "fov:0.75"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
