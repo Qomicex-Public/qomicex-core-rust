@@ -29,20 +29,35 @@ pub fn compare_versions(left: &str, right: &str) -> Option<Ordering> {
 
 fn parse_version(version: &str) -> Option<(Vec<&str>, Option<&str>)> {
     let version = version.trim();
-    let without_build = version.split_once('+').map_or(version, |(core, _)| core);
-    let (core, prerelease) = match without_build.split_once('-') {
-        Some((core, prerelease)) if !prerelease.is_empty() => (core, Some(prerelease)),
+    let version = match version.split_once('+') {
+        Some((version, build)) if valid_identifiers(build, false) => version,
         Some(_) => return None,
-        None => (without_build, None),
+        None => version,
+    };
+    let (core, prerelease) = match version.split_once('-') {
+        Some((core, prerelease)) if valid_identifiers(prerelease, true) => (core, Some(prerelease)),
+        Some(_) => return None,
+        None => (version, None),
     };
     let core = core.split('.').collect::<Vec<_>>();
     if core.is_empty() || core.iter().any(|part| !is_number(part)) {
         return None;
     }
-    if prerelease.is_some_and(|pre| pre.split('.').any(|part| part.is_empty())) {
-        return None;
-    }
     Some((core, prerelease))
+}
+
+fn valid_identifiers(value: &str, reject_numeric_leading_zero: bool) -> bool {
+    !value.is_empty()
+        && value.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !(reject_numeric_leading_zero
+                    && part.len() > 1
+                    && part.starts_with('0')
+                    && is_number(part))
+        })
 }
 
 fn is_number(part: &str) -> bool {
@@ -130,6 +145,29 @@ mod tests {
         );
         assert_eq!(
             compare_versions("1.2.3-rc.1+linux", "1.2.3-rc.1+windows"),
+            Some(Ordering::Equal)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_build_and_prerelease_identifiers() {
+        for version in [
+            "1.2.3+",
+            "1.2.3+build..1",
+            "1.2.3+build_1",
+            "1.2.3-alpha_1",
+            "1.2.3-alpha+",
+            "1.2.3-rc.01",
+            "1.2.3-01",
+        ] {
+            assert_eq!(compare_versions(version, "1.2.3"), None, "{version}");
+        }
+        assert_eq!(
+            compare_versions("1.2.3-rc.1+01", "1.2.3-rc.1"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_versions("1.2.3-alpha+01", "1.2.3-alpha"),
             Some(Ordering::Equal)
         );
     }
