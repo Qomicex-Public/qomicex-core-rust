@@ -204,7 +204,8 @@ struct CachedModMeta {
 /// v7：多条目 `mcmod.info` / `[[mods]]` 的其余 modId 并入 providesIds，旧缓存缺这些 id。
 /// v8：支持 `modList` 包装的 mcmod.info（GTNH gtnhlib 等），v7 缓存这些 jar 的 mod_id 为空。
 /// v9：mcmod.info 容忍裸控制字符、注解依赖截断 `\u{1}`、复合 modId 按 `|` 拆别名。
-const MOD_META_CACHE_VERSION: u32 = 9;
+/// v10：旧缓存缺少嵌套 jar 的 provides 别名和附加 modId。
+const MOD_META_CACHE_VERSION: u32 = 10;
 
 /// jar 的文件身份：创建时间与最后写时间（均为纳秒精度）的组合哈希。
 ///
@@ -713,79 +714,53 @@ fn collect_nested_ids<R: Read + Seek>(
         };
         drop(entry);
 
-        if let Some(id) = nested_jar_id(&bytes, side)
-            && !ids.iter().any(|x| x.eq_ignore_ascii_case(&id))
-        {
-            ids.push(id);
+        if let Some(nested) = nested_jar_ids(&bytes, side) {
+            ids.extend(nested);
         }
     }
     ids
 }
 
-/// 从一个嵌套 jar 的字节里读出它的 mod id，**按实例加载器侧优先**（issue #255）：
-/// 嵌套 jar 同样可能是双端 jar，两侧声明不同 id；若固定读 Fabric 侧，Forge 实例会把
-/// 另一端的 id 记进 `provides_ids`，导致真实的 Forge 侧依赖被判缺失（评审 sourcery 指出）。
-/// 与顶层一致：同侧优先，另一侧兜底。
-///
-/// 逐个读取、命中即返回：三个条目各有上限，若同时留三份字符串，一个嵌套 jar 就可能
-/// 占住数倍内存，并发扫描下会放大成内存压力（评审 sourcery 指出）。
-fn nested_jar_id(bytes: &[u8], side: LoaderSide) -> Option<String> {
+/// 只合并所选侧的身份和别名。嵌套库的依赖不属于容器，也不递归解包。
+fn nested_jar_ids(bytes: &[u8], side: LoaderSide) -> Option<Vec<String>> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).ok()?;
-
-    // 按侧优先顺序排列待读条目；读到第一个可用的 id 就返回
-    let order: [&str; 3] = match side {
-        LoaderSide::NeoForge => [
-            "META-INF/neoforge.mods.toml",
-            "META-INF/mods.toml",
-            "fabric.mod.json",
-        ],
-        LoaderSide::Forge => [
-            "META-INF/mods.toml",
-            "META-INF/neoforge.mods.toml",
-            "fabric.mod.json",
-        ],
-        LoaderSide::Fabric => [
-            "fabric.mod.json",
-            "META-INF/mods.toml",
-            "META-INF/neoforge.mods.toml",
-        ],
-    };
-
-    for entry_name in order {
-        // 每次循环只持有一份内容，进入下一轮前即释放
-        let Ok(content) = read_zip_entry(&mut archive, entry_name) else {
+    for format in metadata_order(side) {
+        let Ok(Some(content)) = read_zip_entry(&mut archive, format.entry_name()) else {
             continue;
         };
-        let Some(content) = content else { continue };
-        let id = if entry_name == "fabric.mod.json" {
-            parse_fabric_id(&content)
-        } else {
-            parse_forge_mod_id(&content)
+        let ids = match format {
+            MetadataFormat::FabricJson => parse_fabric_ids(&content),
+            MetadataFormat::ForgeToml | MetadataFormat::NeoForgeToml => parse_forge_ids(&content),
         };
-        if id.is_some() {
-            return id;
+        if ids.is_some() {
+            return ids;
         }
     }
     None
 }
 
-/// 从 `fabric.mod.json` 文本取 `id`。
-fn parse_fabric_id(content: &str) -> Option<String> {
+fn parse_fabric_ids(content: &str) -> Option<Vec<String>> {
     let Value::Object(obj) = serde_json::from_str::<Value>(content).ok()? else {
         return None;
     };
-    json_str(&obj, "id").filter(|s| !s.trim().is_empty())
+    if !fabric_json_is_usable(&obj) {
+        return None;
+    }
+    let mut ids = vec![json_str(&obj, "id")?];
+    append_fabric_provides(&obj, &mut ids);
+    Some(ids)
 }
 
-/// 从 Forge/NeoForge TOML 文本取 `[[mods]]` 首元素的 `modId`。
-fn parse_forge_mod_id(content: &str) -> Option<String> {
+fn parse_forge_ids(content: &str) -> Option<Vec<String>> {
     let value: toml::Value = content.parse().ok()?;
     let mods = value.as_table()?.get("mods")?.as_array()?;
     let first = mods.first()?.as_table()?;
-    match first.get("modId") {
-        Some(toml::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        _ => None,
+    if !forge_toml_is_usable(first) {
+        return None;
     }
+    let mut ids = vec![first.get("modId")?.as_str()?.to_string()];
+    append_forge_provides(mods, &mut ids);
+    Some(ids)
 }
 
 /// 解析单个 Mod 文件元数据（对应源 GetModList 中 try/catch 包裹的解析块）：
@@ -901,26 +876,7 @@ fn try_parse_mod_metadata<R: Read + Seek>(
     info: &mut ModInfo,
     side: LoaderSide,
 ) -> MetadataOutcome {
-    // 与实例加载器同侧的格式排在最前；余下按修复前的固定顺序补齐
-    let order: [MetadataFormat; 3] = match side {
-        LoaderSide::NeoForge => [
-            MetadataFormat::NeoForgeToml,
-            MetadataFormat::ForgeToml,
-            MetadataFormat::FabricJson,
-        ],
-        LoaderSide::Forge => [
-            MetadataFormat::ForgeToml,
-            MetadataFormat::NeoForgeToml,
-            MetadataFormat::FabricJson,
-        ],
-        LoaderSide::Fabric => [
-            MetadataFormat::FabricJson,
-            MetadataFormat::ForgeToml,
-            MetadataFormat::NeoForgeToml,
-        ],
-    };
-
-    for format in order {
+    for format in metadata_order(side) {
         let content = match read_zip_entry(archive, format.entry_name()) {
             // 该条目读取失败（压缩数据损坏等）→ 只当这一种格式不可用，继续试下一种，
             // 不让一个坏条目连带丢掉同 jar 里完好的另一侧元数据
@@ -947,6 +903,15 @@ enum MetadataFormat {
     FabricJson,
     ForgeToml,
     NeoForgeToml,
+}
+
+fn metadata_order(side: LoaderSide) -> [MetadataFormat; 3] {
+    use MetadataFormat::{FabricJson, ForgeToml, NeoForgeToml};
+    match side {
+        LoaderSide::NeoForge => [NeoForgeToml, ForgeToml, FabricJson],
+        LoaderSide::Forge => [ForgeToml, NeoForgeToml, FabricJson],
+        LoaderSide::Fabric => [FabricJson, ForgeToml, NeoForgeToml],
+    }
 }
 
 impl MetadataFormat {
@@ -1139,16 +1104,14 @@ fn parse_fabric_json<R: Read + Seek>(
     }
     info.mod_id = json_str(&obj, "id").unwrap_or_default();
     info.dependencies = extract_fabric_depends(obj.get("depends"));
-    // `provides`（Fabric 规范：字符串数组，声明本模组额外提供的 mod id）。
-    // 与 mods.toml 的同名字段语义一致，见 finalize_provides_ids。
-    if let Some(Value::Array(items)) = obj.get("provides") {
-        for item in items {
-            if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                info.provides_ids.push(id.to_string());
-            }
-        }
-    }
+    append_fabric_provides(&obj, &mut info.provides_ids);
     true
+}
+
+fn append_fabric_provides(obj: &serde_json::Map<String, Value>, ids: &mut Vec<String>) {
+    if let Some(Value::Array(items)) = obj.get("provides") {
+        ids.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
 }
 
 /// `fabric.mod.json` 是否提供了**可用**元数据。
@@ -1335,27 +1298,7 @@ fn parse_forge_toml<R: Read + Seek>(
     if !self_id.is_empty() {
         info.mod_id = self_id.clone();
     }
-    // `provides`（Forge 规范：`[[mods]]` 下的字符串数组，别名 id）。真实案例：
-    // Forgified Fabric API 用它同时提供 `fabric` / `fabric-api`（issue #373）。
-    if let Some(toml::Value::Array(items)) = mod_table.get("provides") {
-        for item in items {
-            if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                info.provides_ids.push(id.to_string());
-            }
-        }
-    }
-    // 多 [[mods]] 条目：其余条目的 modId 同属本 jar 提供的 id。
-    for other in mods.iter().skip(1) {
-        if let toml::Value::Table(t) = other
-            && let Some(id) = t
-                .get("modId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            info.provides_ids.push(id.to_string());
-        }
-    }
+    append_forge_provides(mods, &mut info.provides_ids);
     let dep_key = if self_id.is_empty() {
         // 无 modId 时无法定位依赖表归属 → 不猜，直接放弃（宁可漏报也不误报）
         None
@@ -1366,6 +1309,28 @@ fn parse_forge_toml<R: Read + Seek>(
         info.dependencies = extract_forge_dependencies(table.get("dependencies"), &key);
     }
     true
+}
+
+fn append_forge_provides(mods: &[toml::Value], ids: &mut Vec<String>) {
+    for (index, entry) in mods.iter().enumerate() {
+        let Some(id) = entry.get("modId").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        if id.trim().is_empty() {
+            continue;
+        }
+        if index != 0 {
+            ids.push(id.to_owned());
+        }
+        if let Some(toml::Value::Array(items)) = entry.get("provides") {
+            ids.extend(
+                items
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
 }
 
 /// `META-INF/mods.toml` 的 `[[mods]]` 首元素是否提供了**可用**元数据。
@@ -2477,6 +2442,74 @@ modId=""
             zip.write_all(content.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn e2e_nested_aliases_survive_cache_without_inheriting_dependencies() {
+        let (game_dir, mods_dir) = temp_game_dir("nested-alias");
+        let cache = game_dir.join("cache");
+        let nested = test_jar_with_entries(&[(
+            "fabric.mod.json",
+            r#"{"id":"cloth-config","provides":["cloth-config2"," CLOTH-CONFIG2 ","freecam","",42],
+                "depends":{"nested-only":"*"}}"#,
+        )]);
+        write_container_jar(
+            &mods_dir.join("freecam.jar"),
+            "freecam",
+            &[("META-INF/jars/cloth-config.jar", nested)],
+            &[],
+        );
+        for hits in [0, 1] {
+            let (mods, actual) = scan_with_cache(&game_dir, Some("fabric"), &cache);
+            assert_eq!(actual, hits);
+            let freecam = find(&mods, "freecam.jar");
+            assert_eq!(freecam.provides_ids, ["cloth-config", "cloth-config2"]);
+            assert!(freecam.dependencies.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&game_dir);
+    }
+
+    #[test]
+    fn nested_aliases_follow_loader_side_and_require_a_valid_id() {
+        let nested = test_jar_with_entries(&[
+            ("fabric.mod.json", r#"{"provides":["orphan"]}"#),
+            (
+                "META-INF/mods.toml",
+                r#"[[mods]]
+modId="forge_lib"
+provides=["forge_alias"]
+[[mods]]
+modId="second"
+provides=["second_alias"]"#,
+            ),
+            (
+                "META-INF/neoforge.mods.toml",
+                "[[mods]]\nmodId=\"neo_lib\"\nprovides=[\"neo_alias\"]",
+            ),
+        ]);
+        let (game_dir, mods_dir) = temp_game_dir("nested-alias-side");
+        write_container_jar(
+            &mods_dir.join("container.jar"),
+            "container",
+            &[("META-INF/jarjar/lib.jar", nested)],
+            &[(
+                "META-INF/jarjar/metadata.json",
+                r#"{"jars":[{"path":"META-INF/jarjar/lib.jar"}]}"#,
+            )],
+        );
+        for loader in ["fabric", "forge"] {
+            let mods = scan(&game_dir, Some(loader));
+            assert_eq!(
+                find(&mods, "container.jar").provides_ids,
+                ["forge_lib", "forge_alias", "second", "second_alias"]
+            );
+        }
+        let mods = scan(&game_dir, Some("neoforge"));
+        assert_eq!(
+            find(&mods, "container.jar").provides_ids,
+            ["neo_lib", "neo_alias"]
+        );
+        let _ = std::fs::remove_dir_all(&game_dir);
     }
 
     #[test]
