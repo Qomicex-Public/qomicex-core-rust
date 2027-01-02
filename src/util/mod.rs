@@ -11,4 +11,5 @@ pub mod murmurhash2;
 pub mod nbt;
 pub mod nbt_full;
 pub mod platform;
+pub mod version;
 pub mod version_json;
