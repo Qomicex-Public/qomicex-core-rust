@@ -782,13 +782,10 @@ fn append_compound_id(ids: &mut Vec<String>, id: &str) {
 
 fn normalize_ids(ids: Vec<String>) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for id in ids {
         let id = id.trim();
-        if id.is_empty()
-            || kept
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(id))
-        {
+        if id.is_empty() || !seen.insert(id.to_ascii_lowercase()) {
             continue;
         }
         kept.push(id.to_owned());
