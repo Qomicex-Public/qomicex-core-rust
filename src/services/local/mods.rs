@@ -781,19 +781,33 @@ fn append_compound_id(ids: &mut Vec<String>, id: &str) {
 }
 
 fn normalize_ids(ids: Vec<String>) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for id in ids {
-        let id = id.trim();
-        if id.is_empty()
-            || kept
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(id))
-        {
-            continue;
-        }
-        kept.push(id.to_owned());
-    }
-    kept
+    let mut kept: Vec<(String, usize)> = ids
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, id)| {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == id.len() {
+                Some((id, index))
+            } else {
+                Some((trimmed.to_owned(), index))
+            }
+        })
+        .collect();
+    // 排序去重避免为每个 ID 保留小写副本，最后恢复首次出现的顺序。
+    kept.sort_unstable_by(|(left, left_index), (right, right_index)| {
+        compare_ids_ignore_ascii_case(left, right).then_with(|| left_index.cmp(right_index))
+    });
+    kept.dedup_by(|current, previous| current.0.eq_ignore_ascii_case(&previous.0));
+    kept.sort_unstable_by_key(|(_, index)| *index);
+    kept.into_iter().map(|(id, _)| id).collect()
+}
+
+fn compare_ids_ignore_ascii_case(left: &str, right: &str) -> std::cmp::Ordering {
+    left.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
 /// 解析单个 Mod 文件元数据（对应源 GetModList 中 try/catch 包裹的解析块）：
@@ -3572,6 +3586,21 @@ version="1.0"
         assert_eq!(info.mod_id, "Baubles|Expanded");
         let provided: Vec<&str> = info.provides_ids.iter().map(|s| s.as_str()).collect();
         assert_eq!(provided, vec!["Baubles", "Expanded"]);
+    }
+
+    #[test]
+    fn mod_id_normalization_keeps_first_spelling_and_order() {
+        assert_eq!(
+            normalize_ids(vec![
+                " Alpha ".to_string(),
+                "BETA".to_string(),
+                "alpha".to_string(),
+                " ".to_string(),
+                "beta".to_string(),
+                "Gamma".to_string(),
+            ]),
+            ["Alpha", "BETA", "Gamma"]
+        );
     }
 
     #[test]
