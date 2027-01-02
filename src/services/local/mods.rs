@@ -740,15 +740,18 @@ fn nested_jar_ids(bytes: &[u8], side: LoaderSide) -> Option<Vec<String>> {
 }
 
 fn parse_fabric_ids(content: &str) -> Option<Vec<String>> {
-    let Value::Object(obj) = serde_json::from_str::<Value>(content).ok()? else {
+    let parsed = serde_json::from_str::<Value>(content)
+        .or_else(|_| serde_json::from_str::<Value>(&escape_control_chars_in_strings(content)));
+    let Ok(Value::Object(obj)) = parsed else {
         return None;
     };
     if !fabric_json_is_usable(&obj) {
         return None;
     }
-    let mut ids = vec![json_str(&obj, "id")?];
+    let mut ids = Vec::new();
+    append_compound_id(&mut ids, &json_str(&obj, "id")?);
     append_fabric_provides(&obj, &mut ids);
-    Some(ids)
+    Some(normalize_ids(ids))
 }
 
 fn parse_forge_ids(content: &str) -> Option<Vec<String>> {
@@ -758,9 +761,39 @@ fn parse_forge_ids(content: &str) -> Option<Vec<String>> {
     if !forge_toml_is_usable(first) {
         return None;
     }
-    let mut ids = vec![first.get("modId")?.as_str()?.to_string()];
-    append_forge_provides(mods, &mut ids);
-    Some(ids)
+    let mut ids = Vec::new();
+    append_compound_id(&mut ids, first.get("modId")?.as_str()?);
+    append_forge_provides(mods, &mut ids, true);
+    Some(normalize_ids(ids))
+}
+
+fn append_compound_id(ids: &mut Vec<String>, id: &str) {
+    if id.contains('|') {
+        ids.extend(
+            id.split('|')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned),
+        );
+    } else if !id.trim().is_empty() {
+        ids.push(id.trim().to_owned());
+    }
+}
+
+fn normalize_ids(ids: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for id in ids {
+        let id = id.trim();
+        if id.is_empty()
+            || kept
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(id))
+        {
+            continue;
+        }
+        kept.push(id.to_owned());
+    }
+    kept
 }
 
 /// 解析单个 Mod 文件元数据（对应源 GetModList 中 try/catch 包裹的解析块）：
@@ -1298,7 +1331,7 @@ fn parse_forge_toml<R: Read + Seek>(
     if !self_id.is_empty() {
         info.mod_id = self_id.clone();
     }
-    append_forge_provides(mods, &mut info.provides_ids);
+    append_forge_provides(mods, &mut info.provides_ids, false);
     let dep_key = if self_id.is_empty() {
         // 无 modId 时无法定位依赖表归属 → 不猜，直接放弃（宁可漏报也不误报）
         None
@@ -1311,7 +1344,7 @@ fn parse_forge_toml<R: Read + Seek>(
     true
 }
 
-fn append_forge_provides(mods: &[toml::Value], ids: &mut Vec<String>) {
+fn append_forge_provides(mods: &[toml::Value], ids: &mut Vec<String>, split_ids: bool) {
     for (index, entry) in mods.iter().enumerate() {
         let Some(id) = entry.get("modId").and_then(toml::Value::as_str) else {
             continue;
@@ -1320,7 +1353,11 @@ fn append_forge_provides(mods: &[toml::Value], ids: &mut Vec<String>) {
             continue;
         }
         if index != 0 {
-            ids.push(id.to_owned());
+            if split_ids {
+                append_compound_id(ids, id);
+            } else {
+                ids.push(id.to_owned());
+            }
         }
         if let Some(toml::Value::Array(items)) = entry.get("provides") {
             ids.extend(
@@ -2450,7 +2487,8 @@ modId=""
         let cache = game_dir.join("cache");
         let nested = test_jar_with_entries(&[(
             "fabric.mod.json",
-            r#"{"id":"cloth-config","provides":["cloth-config2"," CLOTH-CONFIG2 ","freecam","",42],
+            r#"{"id":"cloth-config","description":"locked
+cloth config","provides":["cloth-config2"," CLOTH-CONFIG2 ","freecam","",42],
                 "depends":{"nested-only":"*"}}"#,
         )]);
         write_container_jar(
@@ -2487,7 +2525,86 @@ provides=["second_alias"]"#,
                 "[[mods]]\nmodId=\"neo_lib\"\nprovides=[\"neo_alias\"]",
             ),
         ]);
+        let dual = test_jar_with_entries(&[
+            (
+                "fabric.mod.json",
+                r#"{"id":"fabric_lib","provides":["fabric_alias"]}"#,
+            ),
+            (
+                "META-INF/mods.toml",
+                "[[mods]]\nmodId=\"forge_dual\"\nprovides=[\"forge_dual_alias\"]",
+            ),
+            (
+                "META-INF/neoforge.mods.toml",
+                "[[mods]]\nmodId=\"neo_dual\"\nprovides=[\"neo_dual_alias\"]",
+            ),
+        ]);
         let (game_dir, mods_dir) = temp_game_dir("nested-alias-side");
+        write_container_jar(
+            &mods_dir.join("container.jar"),
+            "container",
+            &[
+                ("META-INF/jarjar/lib.jar", nested),
+                ("META-INF/jarjar/dual.jar", dual),
+            ],
+            &[(
+                "META-INF/jarjar/metadata.json",
+                r#"{"jars":[{"path":"META-INF/jarjar/lib.jar"},{"path":"META-INF/jarjar/dual.jar"}]}"#,
+            )],
+        );
+        let mods = scan(&game_dir, Some("fabric"));
+        assert_eq!(
+            find(&mods, "container.jar").provides_ids,
+            [
+                "forge_lib",
+                "forge_alias",
+                "second",
+                "second_alias",
+                "fabric_lib",
+                "fabric_alias"
+            ]
+        );
+        let mods = scan(&game_dir, Some("forge"));
+        assert_eq!(
+            find(&mods, "container.jar").provides_ids,
+            [
+                "forge_lib",
+                "forge_alias",
+                "second",
+                "second_alias",
+                "forge_dual",
+                "forge_dual_alias"
+            ]
+        );
+        let mods = scan(&game_dir, Some("neoforge"));
+        assert_eq!(
+            find(&mods, "container.jar").provides_ids,
+            ["neo_lib", "neo_alias", "neo_dual", "neo_dual_alias"]
+        );
+        let _ = std::fs::remove_dir_all(&game_dir);
+    }
+
+    #[test]
+    fn nested_compound_ids_become_component_aliases() {
+        let nested = test_jar_with_entries(&[
+            (
+                "fabric.mod.json",
+                r#"{"id":"fabric_one|fabric_two","provides":["fabric_alias"]}"#,
+            ),
+            (
+                "META-INF/mods.toml",
+                r#"[[mods]]
+modId="forge_one|forge_two"
+provides=["forge_alias"]
+[[mods]]
+modId="forge_three|forge_four""#,
+            ),
+            (
+                "META-INF/neoforge.mods.toml",
+                "[[mods]]\nmodId=\"neo_one|neo_two\"",
+            ),
+        ]);
+        let (game_dir, mods_dir) = temp_game_dir("nested-compound");
         write_container_jar(
             &mods_dir.join("container.jar"),
             "container",
@@ -2497,19 +2614,51 @@ provides=["second_alias"]"#,
                 r#"{"jars":[{"path":"META-INF/jarjar/lib.jar"}]}"#,
             )],
         );
-        for loader in ["fabric", "forge"] {
-            let mods = scan(&game_dir, Some(loader));
-            assert_eq!(
-                find(&mods, "container.jar").provides_ids,
-                ["forge_lib", "forge_alias", "second", "second_alias"]
-            );
-        }
+        let mods = scan(&game_dir, Some("fabric"));
+        assert_eq!(
+            find(&mods, "container.jar").provides_ids,
+            ["fabric_one", "fabric_two", "fabric_alias"]
+        );
+        let mods = scan(&game_dir, Some("forge"));
+        assert_eq!(
+            find(&mods, "container.jar").provides_ids,
+            [
+                "forge_one",
+                "forge_two",
+                "forge_alias",
+                "forge_three",
+                "forge_four"
+            ]
+        );
         let mods = scan(&game_dir, Some("neoforge"));
         assert_eq!(
             find(&mods, "container.jar").provides_ids,
-            ["neo_lib", "neo_alias"]
+            ["neo_one", "neo_two"]
         );
         let _ = std::fs::remove_dir_all(&game_dir);
+    }
+
+    #[test]
+    fn nested_aliases_are_cleaned_before_mcmod_read_failure() {
+        let nested = test_jar_with_entries(&[(
+            "fabric.mod.json",
+            r#"{"id":"nested","provides":[" alias ","ALIAS","nested",""]}"#,
+        )]);
+        let mut outer = Vec::new();
+        {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut outer));
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            zip.start_file("META-INF/jars/nested.jar", opts).unwrap();
+            zip.write_all(&nested).unwrap();
+            zip.start_file("mcmod.info", opts).unwrap();
+            zip.write_all(&vec![b' '; (MAX_ZIP_ENTRY_BYTES + 1) as usize])
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let mut info = empty_info();
+        parse_metadata(&outer, &mut info, LoaderSide::Fabric);
+        assert_eq!(info.provides_ids, ["nested", "alias"]);
     }
 
     #[test]
